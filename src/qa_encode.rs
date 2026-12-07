@@ -2,12 +2,20 @@
 
 use core::any::TypeId;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 
 use p3_maybe_rayon::prelude::*;
 
-use crate::alloc_util::{AlignedBuf, stream_copy_bytes, stream_fence};
+use crate::alloc_util::{AlignedBuf, stream_copy_bytes, stream_fence, write_slice};
 use crate::blake3_simd::node_key;
-use crate::field::{BinaryField, EmbedInto, F4Poly128};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl"
+))]
+use crate::field::F4Poly128;
+use crate::field::{BinaryField, EmbedInto};
 use crate::merkle::{DEFAULT_SUBTREE_LOG, MerkleTree, hash_and_build_subtree, leaf_key};
 
 // ============================================================================
@@ -41,13 +49,15 @@ fn butterfly_u_scalar<T: BinaryField>(x: &mut T, y: &mut T) {
 mod avx512_qa {
     use core::arch::x86_64::*;
 
-    use crate::field::simd::avx512::{
+    #[cfg(target_feature = "vpclmulqdq")]
+    use crate::field::simd::avx512::mul_128x4;
+    use crate::field::simd::avx512_soa::{
         Soa512, aos_to_soa_32, aos_to_soa_64, aos_to_soa_128, butterfly_t_radix4_soa,
-        butterfly_t_soa, butterfly_u_radix4_soa, butterfly_u_soa, mul_128x4, soa_to_aos_32,
-        soa_to_aos_64, soa_to_aos_128,
+        butterfly_t_soa, butterfly_u_radix4_soa, butterfly_u_soa, soa_to_aos_32, soa_to_aos_64,
+        soa_to_aos_128,
     };
     #[cfg(target_feature = "avx512vbmi")]
-    use crate::field::simd::avx512::{aos_to_soa_16, soa_to_aos_16};
+    use crate::field::simd::avx512_soa::{aos_to_soa_16, soa_to_aos_16};
     use crate::field::{BinaryField, F4Poly128};
 
     /// `Soa512` radix-8 forward butterfly (3 layers in 16 ZMM registers, zero spills).
@@ -778,6 +788,7 @@ mod avx512_qa {
     }
 
     /// Elementwise product `dst[i] = src[i] * mult[i]` for `F4Poly128` using 4-wide `VPCLMULQDQ`.
+    #[cfg(target_feature = "vpclmulqdq")]
     #[inline]
     pub(crate) unsafe fn mul_slice_128(
         src: &[F4Poly128],
@@ -925,9 +936,13 @@ fn transform_dispatch<T: BinaryField, const FORWARD: bool>(values: &mut [T], wid
                                 let mut x0 = avx512_qa::load_raw_soa512(p.add(off));
                                 let mut x1 = avx512_qa::load_raw_soa512(p.add(stride_bytes + off));
                                 if FORWARD {
-                                    crate::field::simd::avx512::butterfly_t_soa(&mut x0, &mut x1);
+                                    crate::field::simd::avx512_soa::butterfly_t_soa(
+                                        &mut x0, &mut x1,
+                                    );
                                 } else {
-                                    crate::field::simd::avx512::butterfly_u_soa(&mut x0, &mut x1);
+                                    crate::field::simd::avx512_soa::butterfly_u_soa(
+                                        &mut x0, &mut x1,
+                                    );
                                 }
                                 if layer + 1 == upper_layers {
                                     avx512_qa::store_soa512::<F4Poly128>(p.add(off), x0);
@@ -1124,9 +1139,8 @@ where
         let total_parity_elems = parity_blocks * block_elems;
         let use_nt_parity = total_parity_elems * E::NUM_BYTES >= 16 * 1024 * 1024;
         let use_nt_work = block_elems * W::NUM_BYTES >= 16 * 1024 * 1024;
-        // SAFETY: `E` and `W` are POD and every element is overwritten before being read.
-        let mut parity = unsafe { AlignedBuf::<E>::new_uninit(total_parity_elems) };
-        let mut work = unsafe { AlignedBuf::<W>::new_uninit(block_elems) };
+        let mut parity = AlignedBuf::<MaybeUninit<E>>::new_uninit(total_parity_elems);
+        let mut work = AlignedBuf::<MaybeUninit<W>>::new_uninit(block_elems);
 
         let tile_elems = tile_cols * rows;
         let tile_digests = 2 * tile_cols;
@@ -1137,7 +1151,7 @@ where
         // Stage 1: FUSED Systematic Merkle + Forward Inner CRT (`T_low`) + scatter to `work[s][t]`.
         {
             let sys_arena = &mut subtrees[..2 * sys_leaves];
-            let work_ptr = work.as_mut_ptr() as usize;
+            let work_ptr = work.as_mut_ptr().cast::<W>() as usize;
             let num_threads = rayon_threads().max(1);
             let tile_chunk = (num_tiles / (num_threads * 2)).max(1);
             sys_arena
@@ -1183,11 +1197,14 @@ where
                 });
         }
 
+        // SAFETY: Stage 1 initialized every slot `work[s * num_tiles + t]` for all `s, t`.
+        let mut work = unsafe { work.assume_init() };
+
         // Stage 2: FUSED Forward Outer CRT (`T_high`) + Embed + Scale + Inverse Outer CRT (`U_high`)
         //          + non-temporal scatter directly into NATURAL column order `parity[b][t * tile_cols + s]`!
         {
             let same_w_e = TypeId::of::<W>() == TypeId::of::<E>();
-            let parity_ptr = parity.as_mut_ptr() as usize;
+            let parity_ptr = parity.as_mut_ptr().cast::<E>() as usize;
             let spectra = &self.spectra;
             let num_threads = rayon_threads().max(1);
             let stripe_chunk = (tile_cols / (num_threads * 2)).max(1);
@@ -1253,6 +1270,8 @@ where
                 });
         }
         drop(work);
+        // SAFETY: Stage 2 initialized every natural-order slot `parity[b][t * tile_cols + s]` and fenced NT stores.
+        let mut parity = unsafe { parity.assume_init() };
 
         // Stage 3: FUSED Inverse Inner CRT (`U_low`, SoA -> AoS) + NATURAL-ORDER Merkle Subtree Hashing!
         {
@@ -1271,7 +1290,8 @@ where
                 });
         }
 
-        let tree = MerkleTree::finish_from_subtrees(subtrees, total_leaves, subtree_log);
+        // SAFETY: Stage 1 and Stage 3 initialized every systematic and parity subtree block.
+        let tree = unsafe { MerkleTree::finish_from_subtrees(subtrees, total_leaves, subtree_log) };
         (parity, tree)
     }
 
@@ -1287,8 +1307,7 @@ where
         let block_elems = cols * rows;
         let total_parity_elems = parity_blocks * block_elems;
         let use_nt_scatter = total_parity_elems * E::NUM_BYTES >= 16 * 1024 * 1024;
-        // SAFETY: `E` is POD and every element is overwritten before `MerkleTree::new_split` reads it.
-        let mut parity = unsafe { AlignedBuf::<E>::new_uninit(total_parity_elems) };
+        let mut parity = AlignedBuf::<MaybeUninit<E>>::new_uninit(total_parity_elems);
 
         // Pick row-strip height `r_blk` so `cols * r_blk * size_of::<E>() <= 512 KiB` and `r_blk * size_of::<E>() >= 128`.
         let min_r = (128 / E::NUM_BYTES).max(1);
@@ -1299,7 +1318,7 @@ where
             let r_blk = (1usize << max_r_l2.ilog2()).min(rows).max(min_r);
             let num_strips = rows / r_blk;
             let same_field = TypeId::of::<W>() == TypeId::of::<E>();
-            let parity_ptr = parity.as_mut_ptr() as usize;
+            let parity_ptr = parity.as_mut_ptr().cast::<E>() as usize;
             let spectra = &self.spectra;
             let use_soa_w = can_use_soa512::<W>(r_blk);
             let use_soa_e = can_use_soa512::<E>(r_blk);
@@ -1337,29 +1356,20 @@ where
                             fwd_e[c * r_blk..(c + 1) * r_blk].copy_from_slice(src);
                         }
                         if use_soa_e {
-                            let bytes = E::as_bytes_mut(&mut fwd_e);
+                            #[cfg(all(
+                                target_arch = "x86_64",
+                                target_feature = "avx512f",
+                                target_feature = "avx512bw",
+                                target_feature = "avx512vl"
+                            ))]
                             unsafe {
-                                #[cfg(all(
-                                    target_arch = "x86_64",
-                                    target_feature = "avx512f",
-                                    target_feature = "avx512bw",
-                                    target_feature = "avx512vl"
-                                ))]
-                                {
-                                    avx512_qa::convert_aos_to_soa_inplace::<E>(bytes);
-                                    avx512_qa::transform_soa_to_aos_final::<E, true>(
-                                        bytes,
-                                        cols,
-                                        r_blk * E::NUM_BYTES,
-                                    );
-                                }
-                                #[cfg(not(all(
-                                    target_arch = "x86_64",
-                                    target_feature = "avx512f",
-                                    target_feature = "avx512bw",
-                                    target_feature = "avx512vl"
-                                )))]
-                                let _ = bytes;
+                                let bytes = E::as_bytes_mut(&mut fwd_e);
+                                avx512_qa::convert_aos_to_soa_inplace::<E>(bytes);
+                                avx512_qa::transform_soa_to_aos_final::<E, true>(
+                                    bytes,
+                                    cols,
+                                    r_blk * E::NUM_BYTES,
+                                );
                             }
                         } else {
                             forward_transform(&mut fwd_e, r_blk);
@@ -1468,21 +1478,24 @@ where
                 forward_transform(&mut fwd_w, rows);
                 W::embed_slice(&fwd_w, &mut fwd_e);
             }
+            let mut buf = E::zero_vec(block_elems);
             for b in 0..parity_blocks {
                 let mults = &self.spectra[b * cols..(b + 1) * cols];
-                let dst = &mut parity[b * block_elems..(b + 1) * block_elems];
                 for (c, &m) in mults.iter().enumerate() {
                     let off = c * rows;
                     E::scale_slice(
                         &fwd_e[off..off + rows],
-                        &mut dst[off..off + rows],
+                        &mut buf[off..off + rows],
                         m.embed(),
                     );
                 }
-                inverse_transform(dst, rows);
+                inverse_transform(&mut buf, rows);
+                write_slice(&mut parity[b * block_elems..(b + 1) * block_elems], &buf);
             }
         }
 
+        // SAFETY: Every parity element was written by either the row-blocked or direct branch above.
+        let parity = unsafe { parity.assume_init() };
         let tree = MerkleTree::new_split(witness, &parity, rows);
         (parity, tree)
     }
@@ -1492,6 +1505,7 @@ where
 // Internal Helpers
 // ============================================================================
 
+#[allow(clippy::extra_unused_type_parameters)]
 #[inline(always)]
 fn can_use_soa512<T: BinaryField>(rows: usize) -> bool {
     #[cfg(all(
@@ -1741,7 +1755,7 @@ unsafe fn scatter_stripe_to_natural<T: BinaryField>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{F4Poly16, F4Poly32, F4Poly64};
+    use crate::field::{F4Poly16, F4Poly32, F4Poly64, F4Poly128};
     use rand::{SeedableRng, rngs::StdRng};
 
     fn check_transform_roundtrip<T: BinaryField>(n_cols: usize, width: usize) {

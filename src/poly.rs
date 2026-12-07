@@ -1,11 +1,22 @@
 //! Multilinear tables and AVX-512 deferred-reduction evaluations / row folds.
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 use core::any::TypeId;
 
 use p3_maybe_rayon::prelude::*;
 
 use crate::ChallengeField as F;
-use crate::field::{BinaryField, EmbedInto, F4Poly128};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+use crate::field::F4Poly128;
+use crate::field::{BinaryField, EmbedInto};
 
 /// Compute the multilinear equality table `eq(point, ·)` in increasing index order
 /// (first variable in the low bit), accelerated with AVX-512 and Rayon for large tables.
@@ -325,6 +336,11 @@ unsafe fn dot_pair_narrow_avx512<S: EmbedInto<F4Poly128>>(
 pub(crate) fn fold_row<S: EmbedInto<F>>(matrix: &[S], weights: &[F]) -> Vec<F> {
     let height = weights.len();
     assert_eq!(matrix.len() % height, 0);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
     let width = matrix.len() / height;
 
     #[cfg(all(
@@ -663,7 +679,7 @@ pub(crate) fn evaluate<S: EmbedInto<F>>(matrix: &[S], row: &[F], column: &[F]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{F4Poly16, F4Poly32, F4Poly64};
+    use crate::field::{F4Poly16, F4Poly32, F4Poly64, F4Poly128};
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]

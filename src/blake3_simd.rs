@@ -22,6 +22,12 @@ pub(crate) fn node_key() -> [u8; 32] {
     *blake3::hash(b"castor/node/v2").as_bytes()
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl"
+))]
 #[inline]
 pub(crate) fn key_to_words(key: &[u8; 32]) -> [u32; 8] {
     core::array::from_fn(|i| u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap()))
@@ -291,9 +297,13 @@ pub(crate) mod avx512 {
     }
 }
 
-/// Hash a slice of `2 * out.len()` child digests into `out.len()` parent digests using 16-way AVX-512.
+/// Hash a slice of `2 * out.len()` child digests into uninitialized `out` using 16-way AVX-512.
 #[inline]
-pub(crate) fn hash_node_level(key: &[u8; 32], children: &[Digest], out: &mut [Digest]) {
+pub(crate) fn hash_node_level_uninit(
+    key: &[u8; 32],
+    children: &[Digest],
+    out: &mut [core::mem::MaybeUninit<Digest>],
+) {
     debug_assert_eq!(children.len(), 2 * out.len());
     let (pairs, _) = children.as_chunks::<2>();
     #[cfg(all(
@@ -308,24 +318,32 @@ pub(crate) fn hash_node_level(key: &[u8; 32], children: &[Digest], out: &mut [Di
         let (o_chunks, o_tail) = out.as_chunks_mut::<16>();
         for (p, o) in p_chunks.iter().zip(o_chunks) {
             unsafe {
-                avx512::hash16_nodes(&key_words, p.as_ptr(), o.as_mut_ptr());
+                avx512::hash16_nodes(&key_words, p.as_ptr(), o.as_mut_ptr().cast::<Digest>());
             }
         }
         (p_tail, o_tail)
     };
     for (pair, dst) in pairs.iter().zip(out) {
-        *dst = hash_node_single(key, &pair[0], &pair[1]);
+        dst.write(hash_node_single(key, &pair[0], &pair[1]));
     }
 }
 
-/// Hash a slice of contiguous fixed-size leaves into `out` (16-way AVX-512 for `<= 1024 B`,
-/// zero-copy `blake3::Hasher::new_keyed` for `> 1024 B`).
+/// Hash a slice of `2 * out.len()` child digests into `out.len()` parent digests using 16-way AVX-512.
 #[inline]
-pub(crate) fn hash_leaves_contiguous(
+pub(crate) fn hash_node_level(key: &[u8; 32], children: &[Digest], out: &mut [Digest]) {
+    // SAFETY: `hash_node_level_uninit` only writes initialized `Digest` values.
+    let out_uninit = unsafe { crate::alloc_util::slice_as_uninit_mut(out) };
+    hash_node_level_uninit(key, children, out_uninit);
+}
+
+/// Hash a slice of contiguous fixed-size leaves into uninitialized `out` (16-way AVX-512 for
+/// `<= 1024 B`, zero-copy `blake3::Hasher::new_keyed` for `> 1024 B`).
+#[inline]
+pub(crate) fn hash_leaves_contiguous_uninit(
     key: &[u8; 32],
     bytes: &[u8],
     leaf_bytes: usize,
-    out: &mut [Digest],
+    out: &mut [core::mem::MaybeUninit<Digest>],
 ) {
     debug_assert_eq!(bytes.len(), leaf_bytes * out.len());
     #[cfg(all(
@@ -344,19 +362,32 @@ pub(crate) fn hash_leaves_contiguous(
                     &key_words,
                     bytes.as_ptr().add(i * 16 * leaf_bytes),
                     leaf_bytes,
-                    o.as_mut_ptr(),
+                    o.as_mut_ptr().cast::<Digest>(),
                 );
             }
         }
         for (i, dst) in o_tail.iter_mut().enumerate() {
             let start = (full + i) * leaf_bytes;
-            *dst = hash_single_keyed(key, &bytes[start..start + leaf_bytes]);
+            dst.write(hash_single_keyed(key, &bytes[start..start + leaf_bytes]));
         }
         return;
     }
     for (chunk, dst) in bytes.chunks_exact(leaf_bytes).zip(out) {
-        *dst = hash_single_keyed(key, chunk);
+        dst.write(hash_single_keyed(key, chunk));
     }
+}
+
+/// Hash a slice of contiguous fixed-size leaves into `out`.
+#[inline]
+pub(crate) fn hash_leaves_contiguous(
+    key: &[u8; 32],
+    bytes: &[u8],
+    leaf_bytes: usize,
+    out: &mut [Digest],
+) {
+    // SAFETY: `hash_leaves_contiguous_uninit` only writes initialized `Digest` values.
+    let out_uninit = unsafe { crate::alloc_util::slice_as_uninit_mut(out) };
+    hash_leaves_contiguous_uninit(key, bytes, leaf_bytes, out_uninit);
 }
 
 #[cfg(test)]

@@ -12,13 +12,25 @@
 //! 2. Adjacent-pair RS folding matches MLE interpolation with only **ONE** multiplication per pair:
 //!    `fold_pair(q, beta, lo, hi) = lo + (domain_point(2q) + beta) * (lo + hi)`.
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 use core::any::TypeId;
+use core::mem::MaybeUninit;
 
 use p3_maybe_rayon::prelude::*;
 
 use crate::ChallengeField as F;
-use crate::alloc_util::uninit_huge_vec;
-use crate::field::{BinaryField, EmbedInto, F4Poly64, F4Poly128};
+use crate::alloc_util::{assume_init_vec, huge_uninit_vec, slice_as_uninit_mut, write_slice};
+use crate::field::{BinaryField, EmbedInto};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+use crate::field::{F4Poly64, F4Poly128};
 
 /// Precompute odometer XOR steps for advancing `domain_point(index << shift)` when `index`
 /// increments by `1`: if `tz = index.trailing_ones()`, XOR by `steps[tz]`.
@@ -43,17 +55,19 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
     assert!(total_log <= T::BITS, "NTT domain exceeds field dimension");
 
     let n = k_len << log_blowup;
-    // SAFETY: `T` is POD and every element of `out` is overwritten by the parallel copy below.
-    let mut out = unsafe { uninit_huge_vec::<T>(n) };
+    let mut out_uninit = huge_uninit_vec::<T>(n);
     // Replicate `coeffs` into each coset in parallel chunks (utilizing all cores even when `blowup == 1`).
     let copy_chunk = k_len.min(8192);
     let mask = k_len - 1;
-    out.par_chunks_exact_mut(copy_chunk)
+    out_uninit
+        .par_chunks_exact_mut(copy_chunk)
         .enumerate()
         .for_each(|(chunk_idx, dst)| {
             let src_off = (chunk_idx * copy_chunk) & mask;
-            dst.copy_from_slice(&coeffs[src_off..src_off + copy_chunk]);
+            write_slice(dst, &coeffs[src_off..src_off + copy_chunk]);
         });
+    // SAFETY: Every chunk of `out_uninit` was initialized by `write_slice` above.
+    let mut out = unsafe { assume_init_vec(out_uninit) };
 
     if log_k == 0 {
         return out;
@@ -84,7 +98,9 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
     }
 
     let tile_len = 1usize << split;
-    let steps = odometer_steps::<T>(1, total_log);
+    // `q` spans `0..2^(total_log - 1)`, so valid carry bit positions are `0..total_log - 1`
+    // (using `cantor_basis(1..=total_log - 1)`, safe even when `total_log == T::BITS`).
+    let steps = odometer_steps::<T>(1, total_log.saturating_sub(1));
     out.par_chunks_exact_mut(tile_len)
         .enumerate()
         .for_each(|(tile_id, tile)| {
@@ -223,76 +239,82 @@ pub(crate) fn fold_rounds_128(values: &[F], challenges: &[F]) -> Vec<F> {
     let packet_size = 1usize << arity;
     assert_eq!(values.len() % packet_size, 0);
     let out_len = values.len() >> arity;
-    // SAFETY: `F` is POD and every output element is written by `fold_chunk`.
-    let mut out = unsafe { uninit_huge_vec::<F>(out_len) };
+    let mut out = huge_uninit_vec::<F>(out_len);
 
     // Process 64 output elements (`64 << arity` input elements) per L1-resident chunk.
     let chunk_out = out_len.min(64);
     let chunk_in = chunk_out << arity;
-    let steps = odometer_steps::<F>(1, 32);
+    let steps = odometer_steps::<F>(1, (values.len().ilog2() as usize).saturating_sub(1));
 
-    let fold_chunk = |(chunk_id, (src_chunk, dst_chunk)): (usize, (&[F], &mut [F]))| {
-        let mut scratch_a = [F::ZERO; 1024];
-        let mut scratch_b = [F::ZERO; 1024];
-        if chunk_in <= 1024 {
-            let mut cur_len = chunk_in;
-            let mut q_base = chunk_id * (chunk_in >> 1);
-            // Round 0: src_chunk -> scratch_a (or directly to dst_chunk if arity == 1)
-            if arity == 1 {
-                fold_round_slice(src_chunk, dst_chunk, challenges[0], q_base, &steps);
-                return;
-            }
-            cur_len >>= 1;
-            fold_round_slice(
-                src_chunk,
-                &mut scratch_a[..cur_len],
-                challenges[0],
-                q_base,
-                &steps,
-            );
-            let mut in_a = true;
-            for &beta in &challenges[1..arity - 1] {
-                q_base >>= 1;
-                let next_len = cur_len >> 1;
-                if in_a {
-                    fold_round_slice(
-                        &scratch_a[..cur_len],
-                        &mut scratch_b[..next_len],
-                        beta,
-                        q_base,
-                        &steps,
-                    );
-                } else {
-                    fold_round_slice(
-                        &scratch_b[..cur_len],
-                        &mut scratch_a[..next_len],
-                        beta,
-                        q_base,
-                        &steps,
-                    );
+    let fold_chunk =
+        |(chunk_id, (src_chunk, dst_chunk)): (usize, (&[F], &mut [MaybeUninit<F>]))| {
+            let mut scratch_a = [F::ZERO; 1024];
+            let mut scratch_b = [F::ZERO; 1024];
+            if chunk_in <= 1024 {
+                let mut cur_len = chunk_in;
+                let mut q_base = chunk_id * (chunk_in >> 1);
+                // Round 0: src_chunk -> scratch_a (or directly to dst_chunk if arity == 1)
+                if arity == 1 {
+                    fold_round_slice_uninit(src_chunk, dst_chunk, challenges[0], q_base, &steps);
+                    return;
                 }
-                cur_len = next_len;
-                in_a = !in_a;
-            }
-            q_base >>= 1;
-            let src_final = if in_a {
-                &scratch_a[..cur_len]
+                cur_len >>= 1;
+                fold_round_slice(
+                    src_chunk,
+                    &mut scratch_a[..cur_len],
+                    challenges[0],
+                    q_base,
+                    &steps,
+                );
+                let mut in_a = true;
+                for &beta in &challenges[1..arity - 1] {
+                    q_base >>= 1;
+                    let next_len = cur_len >> 1;
+                    if in_a {
+                        fold_round_slice(
+                            &scratch_a[..cur_len],
+                            &mut scratch_b[..next_len],
+                            beta,
+                            q_base,
+                            &steps,
+                        );
+                    } else {
+                        fold_round_slice(
+                            &scratch_b[..cur_len],
+                            &mut scratch_a[..next_len],
+                            beta,
+                            q_base,
+                            &steps,
+                        );
+                    }
+                    cur_len = next_len;
+                    in_a = !in_a;
+                }
+                q_base >>= 1;
+                let src_final = if in_a {
+                    &scratch_a[..cur_len]
+                } else {
+                    &scratch_b[..cur_len]
+                };
+                fold_round_slice_uninit(
+                    src_final,
+                    dst_chunk,
+                    challenges[arity - 1],
+                    q_base,
+                    &steps,
+                );
             } else {
-                &scratch_b[..cur_len]
-            };
-            fold_round_slice(src_final, dst_chunk, challenges[arity - 1], q_base, &steps);
-        } else {
-            // Very large arity (`fold_step >= 5`): fall back to packet-by-packet stack folding.
-            let base_q = chunk_id * chunk_out;
-            for (i, (pkt, dst)) in src_chunk
-                .chunks_exact(packet_size)
-                .zip(dst_chunk.iter_mut())
-                .enumerate()
-            {
-                *dst = fold_packet(base_q + i, pkt, challenges);
+                // Very large arity (`fold_step >= 5`): fall back to packet-by-packet stack folding.
+                let base_q = chunk_id * chunk_out;
+                for (i, (pkt, dst)) in src_chunk
+                    .chunks_exact(packet_size)
+                    .zip(dst_chunk.iter_mut())
+                    .enumerate()
+                {
+                    dst.write(fold_packet(base_q + i, pkt, challenges));
+                }
             }
-        }
-    };
+        };
 
     if out_len >= 1024 {
         values
@@ -307,7 +329,8 @@ pub(crate) fn fold_rounds_128(values: &[F], challenges: &[F]) -> Vec<F> {
             .enumerate()
             .for_each(fold_chunk);
     }
-    out
+    // SAFETY: Every output chunk of `out` was initialized by `fold_chunk`.
+    unsafe { assume_init_vec(out) }
 }
 
 /// Fused Layer-0 `combine(witness_word, coset_params, powers)` + `arity` rounds of RS folding
@@ -329,16 +352,15 @@ pub(crate) fn combine_and_fold_rounds<M: EmbedInto<F>>(
     let out_len = witness_word.len() >> arity;
     assert_eq!(parameters.len(), out_len * count * packet_size);
 
-    // SAFETY: `F` is POD and every output element is written by `run_chunk`.
-    let mut out = unsafe { uninit_huge_vec::<F>(out_len) };
-    let steps = odometer_steps::<F>(1, 32);
+    let mut out = huge_uninit_vec::<F>(out_len);
+    let steps = odometer_steps::<F>(1, (witness_word.len().ilog2() as usize).saturating_sub(1));
 
     // Choose L1-resident chunk of output cosets so `chunk_in = chunk_out * packet_size <= 512`.
     let chunk_out = out_len.min((512 / packet_size).max(1));
     let chunk_in = chunk_out * packet_size;
     let param_chunk = chunk_out * count * packet_size;
 
-    type CombineChunk<'a, M> = (usize, ((&'a [F], &'a [M]), &'a mut [F]));
+    type CombineChunk<'a, M> = (usize, ((&'a [F], &'a [M]), &'a mut [MaybeUninit<F>]));
     let run_chunk = |(chunk_id, ((w_chunk, p_chunk), dst_chunk)): CombineChunk<'_, M>| {
         let mut combined = [F::ZERO; 512];
         let mut scratch = [F::ZERO; 256];
@@ -352,7 +374,7 @@ pub(crate) fn combine_and_fold_rounds<M: EmbedInto<F>>(
             );
             let mut q_base = chunk_id * (chunk_in >> 1);
             if arity == 1 {
-                fold_round_slice(
+                fold_round_slice_uninit(
                     &combined[..chunk_in],
                     dst_chunk,
                     challenges[0],
@@ -399,7 +421,7 @@ pub(crate) fn combine_and_fold_rounds<M: EmbedInto<F>>(
             } else {
                 &combined[..cur_len]
             };
-            fold_round_slice(src_final, dst_chunk, challenges[arity - 1], q_base, &steps);
+            fold_round_slice_uninit(src_final, dst_chunk, challenges[arity - 1], q_base, &steps);
         } else {
             // Very large packet_size (> 512): combine one packet at a time.
             let mut pkt_buf = F::zero_vec(packet_size);
@@ -412,7 +434,7 @@ pub(crate) fn combine_and_fold_rounds<M: EmbedInto<F>>(
                     packet_size,
                     &mut pkt_buf,
                 );
-                dst_chunk[i] = fold_packet(base_q + i, &pkt_buf, challenges);
+                dst_chunk[i].write(fold_packet(base_q + i, &pkt_buf, challenges));
             }
         }
     };
@@ -432,7 +454,8 @@ pub(crate) fn combine_and_fold_rounds<M: EmbedInto<F>>(
             .enumerate()
             .for_each(run_chunk);
     }
-    out
+    // SAFETY: Every output chunk of `out` was initialized by `run_chunk`.
+    unsafe { assume_init_vec(out) }
 }
 
 /// Combine a single coset-contiguous packet `[param_idx][offset_in_coset]` with `witness_packet`
@@ -585,9 +608,15 @@ pub(crate) fn combine_cosets_into<M: EmbedInto<F>>(
     }
 }
 
-/// Fold a single RS round `src` (len `2*m`) -> `dst` (len `m`) starting at pair index `q_base`.
+/// Fold a single RS round `src` (len `2*m`) -> uninitialized `dst` (len `m`) starting at pair index `q_base`.
 #[inline]
-fn fold_round_slice(src: &[F], dst: &mut [F], beta: F, q_base: usize, steps: &[F]) {
+fn fold_round_slice_uninit(
+    src: &[F],
+    dst: &mut [MaybeUninit<F>],
+    beta: F,
+    q_base: usize,
+    steps: &[F],
+) {
     let m = dst.len();
     debug_assert_eq!(src.len(), 2 * m);
 
@@ -598,20 +627,33 @@ fn fold_round_slice(src: &[F], dst: &mut [F], beta: F, q_base: usize, steps: &[F
     ))]
     if m >= 4 && q_base.is_multiple_of(4) {
         unsafe {
-            avx512_ntt::fold_round_128(src, dst, beta, q_base);
+            avx512_ntt::fold_round_128_uninit(src, dst, beta, q_base);
         }
         return;
     }
 
     let mut x_plus_beta = F::domain_point(q_base << 1) + beta;
     for (i, pair) in src.chunks_exact(2).enumerate() {
-        dst[i] = pair[0] + x_plus_beta * (pair[0] + pair[1]);
+        dst[i].write(pair[0] + x_plus_beta * (pair[0] + pair[1]));
         let q = q_base + i;
         let tz = q.trailing_ones() as usize;
         if tz < steps.len() {
             x_plus_beta += steps[tz];
         }
     }
+}
+
+/// Fold a single RS round `src` (len `2*m`) -> `dst` (len `m`) starting at pair index `q_base`.
+#[inline]
+fn fold_round_slice(src: &[F], dst: &mut [F], beta: F, q_base: usize, steps: &[F]) {
+    // SAFETY: `fold_round_slice_uninit` only writes initialized `F` values.
+    fold_round_slice_uninit(
+        src,
+        unsafe { slice_as_uninit_mut(dst) },
+        beta,
+        q_base,
+        steps,
+    );
 }
 
 #[cfg(all(
@@ -781,18 +823,22 @@ mod avx512_ntt {
 
     /// 4-wide AVX-512 1-mul-per-pair RS folding (`q_base` must be a multiple of 4).
     #[inline]
-    pub(crate) unsafe fn fold_round_128(
+    pub(crate) unsafe fn fold_round_128_uninit(
         src: &[F4Poly128],
-        dst: &mut [F4Poly128],
+        dst: &mut [core::mem::MaybeUninit<F4Poly128>],
         beta: F4Poly128,
         q_base: usize,
     ) {
         let m = dst.len();
+        let groups = m / 4;
         let v1 = F4Poly128::cantor_basis(1);
         let v2 = F4Poly128::cantor_basis(2);
-        let mut step3 = [F4Poly128::ZERO; 32];
+        let max_qg = (q_base >> 2) + groups;
+        let step_len = (usize::BITS - max_qg.saturating_sub(1).leading_zeros()) as usize;
+        let step_len = step_len.min(F4Poly128::BITS - 3);
+        let mut step3 = [F4Poly128::ZERO; 64];
         let mut acc = F4Poly128::ZERO;
-        for (k, slot) in step3.iter_mut().enumerate() {
+        for (k, slot) in step3[..step_len].iter_mut().enumerate() {
             acc += F4Poly128::cantor_basis(3 + k);
             *slot = acc;
         }
@@ -802,9 +848,8 @@ mod avx512_ntt {
             let idx_odd = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
 
             let mut base_beta = F4Poly128::domain_point(q_base << 1) + beta;
-            let groups = m / 4;
             let s_ptr = src.as_ptr();
-            let d_ptr = dst.as_mut_ptr();
+            let d_ptr = dst.as_mut_ptr().cast::<F4Poly128>();
             for g in 0..groups {
                 let z0 = load_128x4(s_ptr.add(g * 8));
                 let z1 = load_128x4(s_ptr.add(g * 8 + 4));
@@ -814,13 +859,18 @@ mod avx512_ntt {
                 let diff = _mm512_xor_si512(lo, hi);
                 let out = _mm512_xor_si512(lo, mul_128x4(diff, mult));
                 store_128x4(d_ptr.add(g * 4), out);
-                let qg = (q_base >> 2) + g;
-                base_beta += step3[qg.trailing_ones() as usize];
+                if g + 1 < groups {
+                    let qg = (q_base >> 2) + g;
+                    let tz = qg.trailing_ones() as usize;
+                    if tz < step_len {
+                        base_beta += step3[tz];
+                    }
+                }
             }
             for i in (groups * 4)..m {
                 let lo = src[2 * i];
                 let hi = src[2 * i + 1];
-                dst[i] = lo + (F4Poly128::domain_point((q_base + i) << 1) + beta) * (lo + hi);
+                dst[i].write(lo + (F4Poly128::domain_point((q_base + i) << 1) + beta) * (lo + hi));
             }
         }
     }
@@ -829,6 +879,7 @@ mod avx512_ntt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::F4Poly64;
     use crate::sumcheck::fold_table;
     use rand::{SeedableRng, rngs::StdRng};
 
