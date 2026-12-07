@@ -1,32 +1,18 @@
 use std::{hint::black_box, time::Duration};
 
 use castor::{
-    BrakedownQaPcs, ChallengeField as F, FriConfig, PcsParams, ProximityBoundMode, ProximityBudget,
-    QuasarQaPcs, Transcript,
+    BinaryField, BrakedownQaPcs, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64,
+    FriConfig, PcsParams, ProximityBoundMode, ProximityBudget, QuasarQaPcs, Transcript,
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use p3_binary_field::{BinaryField16, BinaryField32, BinaryField64, TowerLevel};
-use p3_binary_qa::QaField;
-use p3_field::Algebra;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{SeedableRng, rngs::StdRng};
 
 const SEED: u64 = 20261119;
 
-fn fixture<W: QaField>(m: usize) -> (Vec<W>, Vec<F>) {
+fn fixture<W: BinaryField>(m: usize) -> (Vec<W>, Vec<F>) {
     let mut rng = StdRng::seed_from_u64(SEED);
-    let mut bytes = [0; 16];
-    let witness = (0..1 << m)
-        .map(|_| {
-            rng.fill_bytes(&mut bytes[..W::NUM_BYTES]);
-            W::from_le_byte_iter(bytes.into_iter())
-        })
-        .collect();
-    let point = (0..m)
-        .map(|_| {
-            rng.fill_bytes(&mut bytes);
-            F::from_repr(u128::from_le_bytes(bytes))
-        })
-        .collect();
+    let witness = (0..1 << m).map(|_| W::random(&mut rng)).collect();
+    let point = (0..m).map(|_| F::random(&mut rng)).collect();
     (witness, point)
 }
 
@@ -48,7 +34,7 @@ fn transcript() -> Transcript {
 }
 
 fn brakedown(criterion: &mut Criterion, m: usize, c: usize) {
-    let (witness, point) = fixture::<BinaryField32>(m);
+    let (witness, point) = fixture::<F4Poly32>(m);
     let pcs = BrakedownQaPcs::<F>::setup(params(m, m / 2, c), &mut StdRng::seed_from_u64(SEED ^ 1))
         .unwrap();
     let (root, data) = pcs.commit(witness.clone()).unwrap();
@@ -56,7 +42,7 @@ fn brakedown(criterion: &mut Criterion, m: usize, c: usize) {
     let (proof, _) = pcs.eval(&data, &point, value, &mut transcript()).unwrap();
     pcs.verify(&root, &point, value, &proof, &mut transcript())
         .unwrap();
-    let mut group = criterion.benchmark_group(format!("brakedown/m{m}/c{c}/bf32"));
+    let mut group = criterion.benchmark_group(format!("brakedown/m{m}/c{c}/f4poly32"));
     group.throughput(Throughput::Elements(1 << m));
     group.bench_function("commit", |b| {
         b.iter_batched(
@@ -79,10 +65,7 @@ fn brakedown(criterion: &mut Criterion, m: usize, c: usize) {
     group.finish();
 }
 
-fn quasar<W: QaField>(criterion: &mut Criterion, m: usize, c: usize)
-where
-    F: p3_field::ExtensionField<W> + Algebra<W>,
-{
+fn quasar<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
     let (witness, point) = fixture::<W>(m);
     let pcs = QuasarQaPcs::<F>::setup(
         params(m, 5, c),
@@ -96,7 +79,8 @@ where
     verifier
         .verify(&root, &point, value, &proof, &mut transcript())
         .unwrap();
-    let mut group = criterion.benchmark_group(format!("quasar/m{m}/c{c}/bf{}", W::NUM_BYTES * 8));
+    let mut group =
+        criterion.benchmark_group(format!("quasar/m{m}/c{c}/f4poly{}", W::NUM_BYTES * 8));
     group.throughput(Throughput::Elements(1 << m));
     group.bench_function("commit", |b| {
         b.iter_batched(
@@ -124,11 +108,11 @@ fn pcs_comparison(criterion: &mut Criterion) {
     for m in [16, 20] {
         for c in [2, 4] {
             brakedown(criterion, m, c);
-            quasar::<BinaryField32>(criterion, m, c);
+            quasar::<F4Poly32>(criterion, m, c);
         }
     }
-    quasar::<BinaryField16>(criterion, 20, 2);
-    quasar::<BinaryField64>(criterion, 20, 2);
+    quasar::<F4Poly16>(criterion, 20, 2);
+    quasar::<F4Poly64>(criterion, 20, 2);
     quasar::<F>(criterion, 20, 2);
 }
 

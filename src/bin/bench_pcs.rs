@@ -4,14 +4,12 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use castor::{
-    BrakedownQaPcs, ChallengeField as F, EvalTimings, FriConfig, PcsParams, ProofSizeBreakdown,
-    ProximityBoundMode, ProximityBudget, QuasarQaPcs, Transcript, VerifyTimings,
+    BinaryField, BrakedownQaPcs, ChallengeField as F, EmbedInto, EvalTimings, F4Poly16, F4Poly32,
+    F4Poly64, FriConfig, PcsParams, ProofSizeBreakdown, ProximityBoundMode, ProximityBudget,
+    QuasarQaPcs, Transcript, VerifyTimings,
 };
 use clap::{Parser, ValueEnum};
-use p3_binary_field::{BinaryField16, BinaryField32, BinaryField64};
-use p3_binary_qa::QaField;
-use p3_field::{Algebra, ExtensionField};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{SeedableRng, rngs::StdRng};
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Scheme {
@@ -79,14 +77,8 @@ struct Args {
     seed: u64,
 }
 
-fn samples<W: QaField>(rng: &mut StdRng, count: usize) -> Vec<W> {
-    let mut bytes = [0; 16];
-    (0..count)
-        .map(|_| {
-            rng.fill_bytes(&mut bytes[..W::NUM_BYTES]);
-            W::from_le_byte_iter(bytes.into_iter())
-        })
-        .collect()
+fn samples<W: BinaryField>(rng: &mut StdRng, count: usize) -> Vec<W> {
+    (0..count).map(|_| W::random(rng)).collect()
 }
 
 fn geometry(args: &Args, log_rows: usize) -> Result<(PcsParams, ProximityBudget), Box<dyn Error>> {
@@ -223,10 +215,9 @@ fn report(
 
 fn run<W, E, M>(args: &Args) -> Result<(), Box<dyn Error>>
 where
-    W: QaField,
-    E: QaField + ExtensionField<W> + ExtensionField<M>,
-    M: QaField + p3_binary_dft::EncodableLevel,
-    F: Algebra<W> + Algebra<E> + Algebra<M>,
+    W: EmbedInto<E> + EmbedInto<F>,
+    E: EmbedInto<F>,
+    M: EmbedInto<E> + EmbedInto<F>,
 {
     let mut rng = StdRng::seed_from_u64(args.seed);
     let witness = samples::<W>(&mut rng, 1 << args.m);
@@ -333,14 +324,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.threads != 1 {
         return Err("set --threads 1 with --no-default-features".into());
     }
-    type B64 = BinaryField64;
+    type B64 = F4Poly64;
     match (args.witness_bits, args.mult_bits) {
-        (16, 128) => run::<BinaryField16, F, F>(&args),
-        (32, 128) => run::<BinaryField32, F, F>(&args),
+        (16, 128) => run::<F4Poly16, F, F>(&args),
+        (32, 128) => run::<F4Poly32, F, F>(&args),
         (64, 128) => run::<B64, F, F>(&args),
         (128, 128) => run::<F, F, F>(&args),
-        (16, 64) if args.c == 4 => run::<BinaryField16, B64, B64>(&args),
-        (32, 64) if args.c == 4 => run::<BinaryField32, B64, B64>(&args),
+        (16, 64) if args.c == 4 => run::<F4Poly16, B64, B64>(&args),
+        (32, 64) if args.c == 4 => run::<F4Poly32, B64, B64>(&args),
         (64, 64) if args.c == 4 => run::<B64, B64, B64>(&args),
         (128, 64) if args.c == 4 => run::<F, F, B64>(&args),
         _ => {

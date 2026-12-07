@@ -1,8 +1,8 @@
 use castor::{
-    BrakedownProof, BrakedownQaPcs, CastorError, ChallengeField as F, FriConfig, MainOpening,
-    MultiOpening, PcsParams, QuasarProof, QuasarQaPcs, Transcript, VerifyTimings,
+    BinaryField, BrakedownProof, BrakedownQaPcs, CastorError, ChallengeField as F, F4Poly16,
+    F4Poly64, FriConfig, MainOpening, MultiOpening, PcsParams, QuasarProof, QuasarQaPcs,
+    Transcript, VerifyTimings,
 };
-use p3_binary_field::{BinaryField16, BinaryField64, TowerLevel};
 use rand::{SeedableRng, rngs::StdRng};
 
 // Walk the typed proof in wire order and change one byte in its containing field or digest.
@@ -21,23 +21,18 @@ impl ByteFlip {
         }
     }
 
-    fn fields<T: TowerLevel>(&mut self, fields: &mut [T]) {
-        if let Some(offset) = self.offset_in(fields.len() * T::NUM_BYTES) {
-            let field = &mut fields[offset / T::NUM_BYTES];
-            let mut bytes: Vec<_> = field.into_bytes().into_iter().collect();
-            bytes[offset % T::NUM_BYTES] ^= 1;
-            *field = T::from_le_byte_iter(bytes.into_iter());
-        }
+    fn fields<T: BinaryField>(&mut self, fields: &mut [T]) {
+        self.bytes(T::as_bytes_mut(fields));
     }
 
-    fn main_opening<W: TowerLevel, E: TowerLevel>(&mut self, opening: &mut MainOpening<W, E>) {
+    fn main_opening<W: BinaryField, E: BinaryField>(&mut self, opening: &mut MainOpening<W, E>) {
         self.fields(&mut opening.systematic);
         self.fields(&mut opening.parity);
         self.bytes(opening.siblings.as_flattened_mut());
         self.bytes(opening.cap.as_flattened_mut());
     }
 
-    fn opening<T: TowerLevel>(&mut self, opening: &mut MultiOpening<T>) {
+    fn opening<T: BinaryField>(&mut self, opening: &mut MultiOpening<T>) {
         self.fields(&mut opening.values);
         self.bytes(opening.siblings.as_flattened_mut());
         self.bytes(opening.cap.as_flattened_mut());
@@ -66,12 +61,12 @@ fn assert_rejects_each_serialized_byte<P: Clone>(
     }
 }
 
-fn fixture_inputs(params: PcsParams) -> (Vec<BinaryField16>, Vec<F>) {
+fn fixture_inputs(params: PcsParams) -> (Vec<F4Poly16>, Vec<F>) {
     let witness = (0..params.num_values())
-        .map(|i| BinaryField16::from_repr(131 * i as u16 + 7))
+        .map(|i| F4Poly16::from_repr((131u16).wrapping_mul(i as u16).wrapping_add(7)))
         .collect();
     let point = (0..params.ell() as u128)
-        .map(|i| F::from_repr(((89 * i + 45).pow(3) << 57) | (i + 2)))
+        .map(|i| F::from_repr(((89 * i + 45).wrapping_pow(3) << 57) | (i + 2)))
         .collect();
     (witness, point)
 }
@@ -84,8 +79,7 @@ fn assert_siblings_and_cap<T>(opening: &MultiOpening<T>) {
 #[test]
 fn brakedown_rejects_a_flip_at_every_serialized_proof_byte() {
     let params = PcsParams::new(5, 2, 2, 8, 1).unwrap();
-    let pcs =
-        BrakedownQaPcs::<BinaryField64>::setup(params, &mut StdRng::seed_from_u64(38)).unwrap();
+    let pcs = BrakedownQaPcs::<F4Poly64>::setup(params, &mut StdRng::seed_from_u64(42)).unwrap();
     let (witness, point) = fixture_inputs(params);
     let (root, data) = pcs.commit(witness).unwrap();
     let y = pcs.evaluate(&data, &point).unwrap();
@@ -118,8 +112,7 @@ fn quasar_rejects_a_flip_at_every_serialized_proof_byte() {
         queries: 1,
         cap_log: 1,
     };
-    let pcs =
-        QuasarQaPcs::<BinaryField64>::setup(params, fri, &mut StdRng::seed_from_u64(39)).unwrap();
+    let pcs = QuasarQaPcs::<F4Poly64>::setup(params, fri, &mut StdRng::seed_from_u64(39)).unwrap();
     let (witness, point) = fixture_inputs(params);
     let (root, data) = pcs.commit(witness).unwrap();
     let transcript = || Transcript::new(b"quasar/byte-tampering");
