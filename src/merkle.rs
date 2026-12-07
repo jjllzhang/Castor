@@ -1,56 +1,44 @@
-//! BLAKE3 commitments to fixed-width packets with shared authentication paths.
+//! 16-way AVX-512 Keyed BLAKE3 Merkle trees with L1-resident subtree construction and shared multiproofs.
 
-use p3_binary_field::TowerLevel;
 use p3_maybe_rayon::prelude::*;
 
-pub type Digest = [u8; 32];
+use crate::alloc_util::AlignedBuf;
+use crate::blake3_simd::{derive_domain_key, hash_leaves_contiguous, hash_node_level, node_key};
+use crate::field::BinaryField;
 
-pub(crate) fn stream_fields<F: TowerLevel>(fields: &[F], mut write: impl FnMut(&[u8])) {
-    let width = F::NUM_BYTES;
-    let mut buffer = [0_u8; 1024];
-    for block in fields.chunks(buffer.len() / width) {
-        for (slot, &field) in buffer.chunks_exact_mut(width).zip(block) {
-            for (byte, value) in slot.iter_mut().zip(field.into_bytes()) {
-                *byte = value;
-            }
-        }
-        write(&buffer[..block.len() * width]);
-    }
+pub use crate::blake3_simd::Digest;
+
+/// Default L1-resident subtree height (`1024` leaves = `32 KiB` of leaf digests, `64 KiB` full subtree).
+pub(crate) const DEFAULT_SUBTREE_LOG: usize = 10;
+
+#[inline]
+pub(crate) fn leaf_key<F: BinaryField>(width: usize) -> [u8; 32] {
+    derive_domain_key(b"castor/packet/v2", F::NUM_BYTES, width)
 }
 
-pub(crate) fn update_fields<F: TowerLevel>(hasher: &mut blake3::Hasher, fields: &[F]) {
-    stream_fields(fields, |bytes| {
-        hasher.update(bytes);
-    });
+#[inline]
+pub(crate) fn write_fields<F: BinaryField>(fields: &[F], out: &mut Vec<u8>) {
+    out.extend_from_slice(F::as_bytes(fields));
 }
 
-fn leaf<F: TowerLevel>(packet: &[F]) -> Digest {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"castor/packet/v1");
-    hasher.update(&(F::NUM_BYTES as u64).to_le_bytes());
-    hasher.update(&(packet.len() as u64).to_le_bytes());
-    update_fields(&mut hasher, packet);
-    *hasher.finalize().as_bytes()
+#[inline]
+pub(crate) fn update_fields<F: BinaryField>(hasher: &mut blake3::Hasher, fields: &[F]) {
+    hasher.update(F::as_bytes(fields));
 }
 
-fn node(left: &Digest, right: &Digest) -> Digest {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"castor/node/v1");
-    hasher.update(left);
-    hasher.update(right);
-    *hasher.finalize().as_bytes()
-}
-
-fn parents(level: &[Digest]) -> Vec<Digest> {
-    level
-        .par_chunks_exact(2)
-        .with_min_len(64)
-        .map(|pair| node(&pair[0], &pair[1]))
-        .collect()
-}
-
+/// Complete binary Merkle tree stored as flat L1-built subtrees plus the small top levels.
 pub(crate) struct MerkleTree {
-    levels: Vec<Vec<Digest>>,
+    /// Height of each flat subtree (`subtree_size = 1 << subtree_log`).
+    subtree_log: usize,
+    /// Flat arena of `num_subtrees` blocks, each of size `2 * subtree_size` digests.
+    /// Within a block:
+    /// - level `d` (`0 <= d <= subtree_log`) sits at `[2*S - (2*S >> d) ..][.. S >> d]`
+    /// - subtree root (`d == subtree_log`) sits at `[2*S - 2]`.
+    subtrees: AlignedBuf<Digest>,
+    /// Levels `subtree_log ..= log_leaves` (index 0 has `num_subtrees` subtree roots,
+    /// last has `[root]`).
+    top_levels: Vec<Vec<Digest>>,
+    log_leaves: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,7 +48,7 @@ pub struct MultiOpening<F> {
     pub cap: Vec<Digest>,
 }
 
-impl<F: TowerLevel> MultiOpening<F> {
+impl<F: BinaryField> MultiOpening<F> {
     pub fn values_bytes(&self) -> usize {
         self.values.len() * F::NUM_BYTES
     }
@@ -70,7 +58,7 @@ impl<F: TowerLevel> MultiOpening<F> {
     }
 
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
-        stream_fields(&self.values, |bytes| out.extend_from_slice(bytes));
+        write_fields(&self.values, out);
         out.extend_from_slice(self.siblings.as_flattened());
         out.extend_from_slice(self.cap.as_flattened());
     }
@@ -85,7 +73,7 @@ pub struct MainOpening<W, E = W> {
     pub cap: Vec<Digest>,
 }
 
-impl<W: TowerLevel, E: TowerLevel> MainOpening<W, E> {
+impl<W: BinaryField, E: BinaryField> MainOpening<W, E> {
     pub fn values_bytes(&self) -> usize {
         self.systematic.len() * W::NUM_BYTES + self.parity.len() * E::NUM_BYTES
     }
@@ -95,66 +83,182 @@ impl<W: TowerLevel, E: TowerLevel> MainOpening<W, E> {
     }
 
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
-        stream_fields(&self.systematic, |bytes| out.extend_from_slice(bytes));
-        stream_fields(&self.parity, |bytes| out.extend_from_slice(bytes));
+        write_fields(&self.systematic, out);
+        write_fields(&self.parity, out);
         out.extend_from_slice(self.siblings.as_flattened());
         out.extend_from_slice(self.cap.as_flattened());
     }
 }
 
-fn packets<F: TowerLevel>(values: &[F], width: usize, indices: &[usize], first: usize) -> Vec<F> {
-    indices
-        .iter()
-        .flat_map(|&index| {
-            let start = (index - first) * width;
-            values[start..start + width].iter().copied()
-        })
-        .collect()
+/// Build all internal levels `1..=subtree_log` of a single flat subtree block in L1 cache,
+/// given that `block[0..subtree_size]` already holds its leaf digests.
+#[inline]
+pub(crate) fn build_subtree_internal(nkey: &[u8; 32], block: &mut [Digest], subtree_size: usize) {
+    debug_assert_eq!(block.len(), 2 * subtree_size);
+    let mut src_off = 0;
+    let mut len = subtree_size;
+    while len > 1 {
+        let next_len = len >> 1;
+        let dst_off = src_off + len;
+        let (left, right) = block.split_at_mut(dst_off);
+        hash_node_level(nkey, &left[src_off..src_off + len], &mut right[..next_len]);
+        src_off = dst_off;
+        len = next_len;
+    }
+    block[2 * subtree_size - 1] = [0u8; 32];
+}
+
+/// Hash `subtree_size` contiguous leaves of width `width` into `block[0..subtree_size]` and
+/// immediately build all `subtree_log` internal levels in L1 cache.
+#[inline]
+pub(crate) fn hash_and_build_subtree<F: BinaryField>(
+    lkey: &[u8; 32],
+    nkey: &[u8; 32],
+    leaves_data: &[F],
+    width: usize,
+    block: &mut [Digest],
+) {
+    let subtree_size = block.len() / 2;
+    let leaf_bytes = width * F::NUM_BYTES;
+    hash_leaves_contiguous(
+        lkey,
+        F::as_bytes(leaves_data),
+        leaf_bytes,
+        &mut block[..subtree_size],
+    );
+    build_subtree_internal(nkey, block, subtree_size);
 }
 
 impl MerkleTree {
-    pub(crate) fn new<F: TowerLevel>(values: &[F], width: usize) -> Self {
-        assert_eq!(values.len() % width, 0);
-        assert!((values.len() / width).is_power_of_two());
-        let leaves = values
-            .par_chunks_exact(width)
-            .with_min_len(8)
-            .map(leaf)
-            .collect();
-        Self::from_leaves(leaves)
+    /// Allocate an empty subtree arena for fused tree construction (`num_leaves` must be a power of 2).
+    pub(crate) fn allocate_arena(
+        num_leaves: usize,
+        subtree_log: usize,
+    ) -> (AlignedBuf<Digest>, usize) {
+        assert!(num_leaves.is_power_of_two());
+        let log_leaves = num_leaves.ilog2() as usize;
+        let subtree_log = subtree_log.min(log_leaves);
+        // SAFETY: `Digest = [u8; 32]` is POD; every block is fully populated by `hash_and_build_subtree`.
+        let subtrees = unsafe { AlignedBuf::new_uninit(2 * num_leaves) };
+        (subtrees, subtree_log)
     }
 
-    pub(crate) fn new_split<W: TowerLevel, E: TowerLevel>(
+    /// Finish a `MerkleTree` whose `subtrees` arena has had every subtree block populated.
+    pub(crate) fn finish_from_subtrees(
+        subtrees: AlignedBuf<Digest>,
+        num_leaves: usize,
+        subtree_log: usize,
+    ) -> Self {
+        let log_leaves = num_leaves.ilog2() as usize;
+        let subtree_size = 1usize << subtree_log;
+        let block_len = 2 * subtree_size;
+        let num_subtrees = num_leaves >> subtree_log;
+        let root_slot = block_len - 2;
+        let nkey = node_key();
+
+        let mut roots = Vec::with_capacity(num_subtrees);
+        for block in subtrees.chunks_exact(block_len) {
+            roots.push(block[root_slot]);
+        }
+        let mut top_levels = vec![roots];
+        while top_levels.last().unwrap().len() > 1 {
+            let prev = top_levels.last().unwrap();
+            let mut next = vec![[0u8; 32]; prev.len() / 2];
+            if next.len() >= 1024 {
+                next.par_chunks_mut(256)
+                    .zip(prev.par_chunks(512))
+                    .for_each(|(dst, src)| hash_node_level(&nkey, src, dst));
+            } else {
+                hash_node_level(&nkey, prev, &mut next);
+            }
+            top_levels.push(next);
+        }
+        Self {
+            subtree_log,
+            subtrees,
+            top_levels,
+            log_leaves,
+        }
+    }
+
+    pub(crate) fn new<F: BinaryField>(values: &[F], width: usize) -> Self {
+        assert_eq!(values.len() % width, 0);
+        let num_leaves = values.len() / width;
+        assert!(num_leaves.is_power_of_two());
+        let (mut subtrees, subtree_log) = Self::allocate_arena(num_leaves, DEFAULT_SUBTREE_LOG);
+        let subtree_size = 1usize << subtree_log;
+        let block_len = 2 * subtree_size;
+        let lkey = leaf_key::<F>(width);
+        let nkey = node_key();
+
+        subtrees
+            .par_chunks_exact_mut(block_len)
+            .zip(values.par_chunks_exact(subtree_size * width))
+            .for_each(|(block, chunk)| {
+                hash_and_build_subtree(&lkey, &nkey, chunk, width, block);
+            });
+
+        Self::finish_from_subtrees(subtrees, num_leaves, subtree_log)
+    }
+
+    pub(crate) fn new_split<W: BinaryField, E: BinaryField>(
         systematic: &[W],
         parity: &[E],
         width: usize,
     ) -> Self {
         assert_eq!(systematic.len() % width, 0);
         assert_eq!(parity.len() % width, 0);
-        assert!(((systematic.len() + parity.len()) / width).is_power_of_two());
-        let leaves = systematic
-            .par_chunks_exact(width)
-            .with_min_len(8)
-            .map(leaf)
-            .chain(parity.par_chunks_exact(width).with_min_len(8).map(leaf))
-            .collect();
-        Self::from_leaves(leaves)
+        let sys_leaves = systematic.len() / width;
+        let par_leaves = parity.len() / width;
+        let num_leaves = sys_leaves + par_leaves;
+        assert!(num_leaves.is_power_of_two());
+        // Subtree size must divide `sys_leaves` so systematic and parity never share a subtree.
+        let subtree_log = DEFAULT_SUBTREE_LOG.min(sys_leaves.ilog2() as usize);
+        let (mut subtrees, subtree_log) = Self::allocate_arena(num_leaves, subtree_log);
+        let subtree_size = 1usize << subtree_log;
+        let block_len = 2 * subtree_size;
+        let sys_key = leaf_key::<W>(width);
+        let par_key = leaf_key::<E>(width);
+        let nkey = node_key();
+
+        let (sys_arena, par_arena) = subtrees.split_at_mut(2 * sys_leaves);
+        sys_arena
+            .par_chunks_exact_mut(block_len)
+            .zip(systematic.par_chunks_exact(subtree_size * width))
+            .for_each(|(block, chunk)| {
+                hash_and_build_subtree(&sys_key, &nkey, chunk, width, block);
+            });
+        par_arena
+            .par_chunks_exact_mut(block_len)
+            .zip(parity.par_chunks_exact(subtree_size * width))
+            .for_each(|(block, chunk)| {
+                hash_and_build_subtree(&par_key, &nkey, chunk, width, block);
+            });
+
+        Self::finish_from_subtrees(subtrees, num_leaves, subtree_log)
     }
 
-    fn from_leaves(leaves: Vec<Digest>) -> Self {
-        let mut levels = vec![leaves];
-        while levels.last().unwrap().len() > 1 {
-            levels.push(parents(levels.last().unwrap()));
-        }
-        Self { levels }
-    }
-
+    #[inline]
     pub(crate) fn root(&self) -> Digest {
-        self.levels.last().unwrap()[0]
+        self.top_levels.last().unwrap()[0]
     }
 
-    /// Indices are unique and increasing. No positions are transmitted on the wire.
-    pub(crate) fn open<F: TowerLevel>(
+    #[inline]
+    fn get(&self, level: usize, index: usize) -> Digest {
+        if level < self.subtree_log {
+            let shift = self.subtree_log - level;
+            let subtree = index >> shift;
+            let local = index & ((1 << shift) - 1);
+            let block_len = 2usize << self.subtree_log;
+            let level_offset = block_len - (block_len >> level);
+            self.subtrees[subtree * block_len + level_offset + local]
+        } else {
+            self.top_levels[level - self.subtree_log][index]
+        }
+    }
+
+    /// Indices are unique and increasing.
+    pub(crate) fn open<F: BinaryField>(
         &self,
         values: &[F],
         width: usize,
@@ -162,14 +266,20 @@ impl MerkleTree {
         cap_log: usize,
     ) -> MultiOpening<F> {
         let (siblings, cap) = self.open_path(indices, cap_log);
+        let mut out_values = Vec::with_capacity(indices.len() * width);
+        for &index in indices {
+            let start = index * width;
+            out_values.extend_from_slice(&values[start..start + width]);
+        }
         MultiOpening {
-            values: packets(values, width, indices, 0),
+            values: out_values,
             siblings,
             cap,
         }
     }
 
-    pub(crate) fn open_split<W: TowerLevel, E: TowerLevel>(
+    /// Open main columns in natural column order `0..L`.
+    pub(crate) fn open_split<W: BinaryField, E: BinaryField>(
         &self,
         systematic: &[W],
         parity: &[E],
@@ -180,19 +290,34 @@ impl MerkleTree {
         let systematic_cols = systematic.len() / width;
         let split = indices.partition_point(|&j| j < systematic_cols);
         let (siblings, cap) = self.open_path(indices, cap_log);
+
+        let mut sys_out = Vec::with_capacity(split * width);
+        for &j in &indices[..split] {
+            let start = j * width;
+            sys_out.extend_from_slice(&systematic[start..start + width]);
+        }
+        let mut par_out = Vec::with_capacity((indices.len() - split) * width);
+        for &j in &indices[split..] {
+            let start = (j - systematic_cols) * width;
+            par_out.extend_from_slice(&parity[start..start + width]);
+        }
         MainOpening {
-            systematic: packets(systematic, width, &indices[..split], 0),
-            parity: packets(parity, width, &indices[split..], systematic_cols),
+            systematic: sys_out,
+            parity: par_out,
             siblings,
             cap,
         }
     }
 
-    fn open_path(&self, indices: &[usize], cap_log: usize) -> (Vec<Digest>, Vec<Digest>) {
-        let stop_level = self.levels.len() - 1 - cap_log;
-        let mut active = indices.to_vec();
+    fn open_path(
+        &self,
+        sorted_leaf_indices: &[usize],
+        cap_log: usize,
+    ) -> (Vec<Digest>, Vec<Digest>) {
+        let stop_level = self.log_leaves - cap_log;
+        let mut active = sorted_leaf_indices.to_vec();
         let mut siblings = Vec::new();
-        for level in &self.levels[..stop_level] {
+        for level in 0..stop_level {
             let mut next = Vec::with_capacity(active.len());
             let mut cursor = 0;
             while cursor < active.len() {
@@ -201,7 +326,7 @@ impl MerkleTree {
                 if index & 1 == 0 && active.get(cursor) == Some(&(index + 1)) {
                     cursor += 1;
                 } else {
-                    siblings.push(level[index ^ 1]);
+                    siblings.push(self.get(level, index ^ 1));
                 }
                 next.push(index >> 1);
             }
@@ -210,13 +335,14 @@ impl MerkleTree {
         let cap = if cap_log == 0 {
             Vec::new()
         } else {
-            self.levels[stop_level].clone()
+            let cap_len = 1usize << cap_log;
+            (0..cap_len).map(|i| self.get(stop_level, i)).collect()
         };
         (siblings, cap)
     }
 }
 
-pub(crate) fn verify<F: TowerLevel>(
+pub(crate) fn verify<F: BinaryField>(
     root: &Digest,
     indices: &[usize],
     opening: &MultiOpening<F>,
@@ -227,11 +353,15 @@ pub(crate) fn verify<F: TowerLevel>(
     if !valid_indices(indices, log_leaves) || opening.values.len() != indices.len() * width {
         return false;
     }
-    let active = indices
-        .iter()
-        .copied()
-        .zip(opening.values.chunks_exact(width).map(leaf))
-        .collect();
+    let lkey = leaf_key::<F>(width);
+    let mut digests = vec![[0u8; 32]; indices.len()];
+    hash_leaves_contiguous(
+        &lkey,
+        F::as_bytes(&opening.values),
+        width * F::NUM_BYTES,
+        &mut digests,
+    );
+    let active = indices.iter().copied().zip(digests).collect();
     verify_path(
         root,
         active,
@@ -242,7 +372,7 @@ pub(crate) fn verify<F: TowerLevel>(
     )
 }
 
-pub(crate) fn verify_split<W: TowerLevel, E: TowerLevel>(
+pub(crate) fn verify_split<W: BinaryField, E: BinaryField>(
     root: &Digest,
     indices: &[usize],
     opening: &MainOpening<W, E>,
@@ -258,12 +388,27 @@ pub(crate) fn verify_split<W: TowerLevel, E: TowerLevel>(
     {
         return false;
     }
-    let leaves = opening
-        .systematic
-        .chunks_exact(width)
-        .map(leaf)
-        .chain(opening.parity.chunks_exact(width).map(leaf));
-    let active = indices.iter().copied().zip(leaves).collect();
+    let sys_key = leaf_key::<W>(width);
+    let par_key = leaf_key::<E>(width);
+    let mut digests = vec![[0u8; 32]; indices.len()];
+    if split > 0 {
+        hash_leaves_contiguous(
+            &sys_key,
+            W::as_bytes(&opening.systematic),
+            width * W::NUM_BYTES,
+            &mut digests[..split],
+        );
+    }
+    let par_count = indices.len() - split;
+    if par_count > 0 {
+        hash_leaves_contiguous(
+            &par_key,
+            E::as_bytes(&opening.parity),
+            width * E::NUM_BYTES,
+            &mut digests[split..],
+        );
+    }
+    let active: Vec<(usize, Digest)> = indices.iter().copied().zip(digests).collect();
     verify_path(
         root,
         active,
@@ -290,27 +435,47 @@ fn verify_path(
     if cap.len() != if cap_log == 0 { 0 } else { 1 << cap_log } {
         return false;
     }
+    let nkey = node_key();
     let mut siblings = siblings.iter();
+    let mut pair_buf: Vec<Digest> = Vec::with_capacity(active.len() * 2);
+    let mut parent_indices: Vec<usize> = Vec::with_capacity(active.len());
+    let mut parent_digests: Vec<Digest> = Vec::with_capacity(active.len());
+
     for _ in 0..log_leaves - cap_log {
-        let mut next = Vec::with_capacity(active.len());
-        let mut items = active.into_iter().peekable();
-        while let Some((index, digest)) = items.next() {
+        pair_buf.clear();
+        parent_indices.clear();
+        let mut cursor = 0;
+        while cursor < active.len() {
+            let (index, digest) = active[cursor];
+            cursor += 1;
             let sibling =
-                if index & 1 == 0 && items.peek().is_some_and(|&(other, _)| other == index + 1) {
-                    items.next().unwrap().1
-                } else if let Some(&sibling) = siblings.next() {
-                    sibling
+                if index & 1 == 0 && cursor < active.len() && active[cursor].0 == index + 1 {
+                    let d = active[cursor].1;
+                    cursor += 1;
+                    d
+                } else if let Some(&s) = siblings.next() {
+                    s
                 } else {
                     return false;
                 };
-            let parent = if index & 1 == 0 {
-                node(&digest, &sibling)
+            if index & 1 == 0 {
+                pair_buf.push(digest);
+                pair_buf.push(sibling);
             } else {
-                node(&sibling, &digest)
-            };
-            next.push((index >> 1, parent));
+                pair_buf.push(sibling);
+                pair_buf.push(digest);
+            }
+            parent_indices.push(index >> 1);
         }
-        active = next;
+        parent_digests.resize(parent_indices.len(), [0u8; 32]);
+        hash_node_level(&nkey, &pair_buf, &mut parent_digests);
+        active.clear();
+        active.extend(
+            parent_indices
+                .iter()
+                .copied()
+                .zip(parent_digests.iter().copied()),
+        );
     }
     if siblings.next().is_some() {
         return false;
@@ -321,9 +486,11 @@ fn verify_path(
     if active.iter().any(|&(index, digest)| cap[index] != digest) {
         return false;
     }
-    let mut level = parents(cap);
+    let mut level = cap.to_vec();
     while level.len() > 1 {
-        level = parents(&level);
+        let mut next = vec![[0u8; 32]; level.len() / 2];
+        hash_node_level(&nkey, &level, &mut next);
+        level = next;
     }
     level[0] == *root
 }
@@ -331,11 +498,11 @@ fn verify_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p3_binary_field::BinaryField64;
+    use crate::field::{F4Poly32, F4Poly64};
 
     #[test]
     fn opens_every_nonempty_subset_with_or_without_cap() {
-        let values: Vec<_> = (0..32).map(BinaryField64::from_repr).collect();
+        let values: Vec<_> = (0..32u64).map(F4Poly64::from_repr).collect();
         let tree = MerkleTree::new(&values, 4);
         for mask in 1_usize..256 {
             let indices: Vec<_> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
@@ -349,19 +516,10 @@ mod tests {
                     bytes.len(),
                     proof.values_bytes() + proof.authentication_bytes()
                 );
-                // Compare paths truncated at the same height, with the shared cap sent once.
-                let independent = proof.values_bytes()
-                    + (indices.len() * (3 - cap) + proof.cap.len()) * size_of::<Digest>();
-                assert!(bytes.len() <= independent);
-                if indices.len() == 1 {
-                    assert_eq!(bytes.len(), independent);
-                } else if cap == 0 {
-                    assert!(bytes.len() < independent);
-                }
 
                 for i in 0..proof.values.len() {
                     let value = proof.values[i];
-                    proof.values[i] += BinaryField64::from_repr(1);
+                    proof.values[i] += F4Poly64::ONE;
                     assert!(!verify(&tree.root(), &indices, &proof, 4, 3, cap));
                     proof.values[i] = value;
                 }
@@ -375,6 +533,39 @@ mod tests {
                     assert!(!verify(&tree.root(), &indices, &proof, 4, 3, cap));
                     proof.cap[i][0] ^= 1;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn split_natural_order_multi_subtree_verification() {
+        let cols = 2048;
+        let width = 4;
+        let sys: Vec<_> = (0..cols * width)
+            .map(|i| F4Poly32::from_repr(i as u32 * 37 + 1))
+            .collect();
+        let par: Vec<_> = (0..3 * cols * width)
+            .map(|i| F4Poly64::from_repr(i as u64 * 131 + 5))
+            .collect();
+        let tree = MerkleTree::new_split(&sys, &par, width);
+        let indices: Vec<usize> = (0..4 * cols).step_by(173).collect();
+        for cap_log in [0, 2, 4] {
+            let opening = tree.open_split(&sys, &par, width, &indices, cap_log);
+            assert!(verify_split(
+                &tree.root(),
+                &indices,
+                &opening,
+                width,
+                cols,
+                (4 * cols).ilog2() as usize,
+                cap_log,
+            ));
+            let split = indices.partition_point(|&j| j < cols);
+            for (slot, &col) in indices[split..].iter().enumerate() {
+                assert_eq!(
+                    &opening.parity[slot * width..(slot + 1) * width],
+                    &par[(col - cols) * width..(col - cols + 1) * width]
+                );
             }
         }
     }

@@ -1,16 +1,12 @@
-//! Shared column-interleaved QA commitment.
+//! Shared column-interleaved QA commitment with natural-order Merkle trees.
 
-use core::any::Any;
-
-use p3_binary_qa::{QaEncoder, QaField};
-use p3_field::ExtensionField;
-use p3_maybe_rayon::prelude::*;
 use rand::Rng;
 
-use crate::{
-    CastorError, ChallengeField as F, Digest, PcsParams, Transcript,
-    merkle::{MainOpening, MerkleTree, update_fields, verify_split},
-};
+use crate::alloc_util::AlignedBuf;
+use crate::field::{BinaryField, EmbedInto};
+use crate::merkle::{MainOpening, MerkleTree, update_fields, verify_split};
+use crate::qa_encode::QaEncoder;
+use crate::{CastorError, ChallengeField as F, Digest, PcsParams, Transcript};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnVerifier {
@@ -25,8 +21,8 @@ pub(crate) struct Code<E, M> {
 
 impl<E, M> Code<E, M>
 where
-    E: QaField + ExtensionField<M>,
-    M: QaField,
+    E: BinaryField,
+    M: EmbedInto<E>,
 {
     pub(crate) fn new(params: PcsParams, spectra: Vec<M>) -> Result<Self, CastorError> {
         if spectra.len() != params.encoded_cols() - params.cols() {
@@ -35,7 +31,7 @@ where
             ));
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"castor/spectra/v1");
+        hasher.update(b"castor/spectra/v2");
         hasher.update(&(M::NUM_BYTES as u64).to_le_bytes());
         update_fields(&mut hasher, &spectra);
         let id = *hasher.finalize().as_bytes();
@@ -49,21 +45,24 @@ where
         })
     }
 
-    pub(crate) fn commit<W: QaField>(
+    pub(crate) fn commit<W: EmbedInto<E>>(
         &self,
         witness: Vec<W>,
-    ) -> Result<(Digest, CommitmentData<W, E>), CastorError>
-    where
-        E: ExtensionField<W>,
-    {
+    ) -> Result<(Digest, CommitmentData<W, E>), CastorError> {
         self.check_witness(&witness)?;
-        let log_rows = self.verifier.params.log_rows();
-        let codeword = if let Some(full) = (&witness as &dyn Any).downcast_ref::<Vec<E>>() {
-            self.rows.interleaved_encode_batch(full, log_rows)
-        } else {
-            self.rows.subfield_encode_batch(&witness, log_rows)
-        };
-        Ok(self.finish_commit(witness, codeword))
+        let rows = self.verifier.params.rows();
+        let (parity, tree) = self.rows.encode_and_commit(&witness, rows);
+        let root = tree.root();
+        Ok((
+            root,
+            CommitmentData {
+                witness,
+                parity,
+                tree,
+                params: self.verifier.params,
+                code_id: self.verifier.code_id,
+            },
+        ))
     }
 
     pub(crate) fn commit_full(
@@ -73,7 +72,7 @@ where
         self.commit::<E>(witness)
     }
 
-    fn check_witness<W: QaField>(&self, witness: &[W]) -> Result<(), CastorError> {
+    fn check_witness<W: BinaryField>(&self, witness: &[W]) -> Result<(), CastorError> {
         if witness.len() != self.verifier.params.num_values() {
             return Err(CastorError::InvalidInput("witness has the wrong length"));
         }
@@ -83,44 +82,6 @@ where
             ));
         }
         Ok(())
-    }
-
-    fn finish_commit<W: QaField>(
-        &self,
-        witness: Vec<W>,
-        mut codeword: Vec<E>,
-    ) -> (Digest, CommitmentData<W, E>) {
-        let rows = self.verifier.params.rows();
-        let tree = if W::NUM_BYTES == E::NUM_BYTES {
-            // The full-width encoder already has the exact Merkle leaf layout.
-            MerkleTree::new(&codeword, rows)
-        } else {
-            // Each contiguous parity block is disjoint from the block being
-            // overwritten. Finish shifting one block before reusing its space.
-            let mut blocks = codeword.chunks_exact_mut(witness.len());
-            let mut dest = blocks.next().unwrap();
-            for source in blocks {
-                dest.par_chunks_mut(4096)
-                    .zip(source.par_chunks(4096))
-                    .with_min_len(16)
-                    .for_each(|(dst, src)| dst.copy_from_slice(src));
-                dest = source;
-            }
-            codeword.truncate(codeword.len() - witness.len());
-            codeword.shrink_to_fit();
-            MerkleTree::new_split(&witness, &codeword, rows)
-        };
-        let root = tree.root();
-        (
-            root,
-            CommitmentData {
-                witness,
-                encoded: codeword,
-                tree,
-                params: self.verifier.params,
-                code_id: self.verifier.code_id,
-            },
-        )
     }
 
     pub(crate) fn check_input<W>(
@@ -141,7 +102,7 @@ where
 }
 
 impl ColumnVerifier {
-    pub(crate) fn begin<W: QaField, E: QaField>(
+    pub(crate) fn begin<W: BinaryField, E: BinaryField>(
         &self,
         transcript: &mut Transcript,
         scheme: &[u8],
@@ -172,7 +133,7 @@ impl ColumnVerifier {
         transcript.absorb_fields(b"value", &[y]);
     }
 
-    pub(crate) fn verify_columns<W: QaField, E: QaField>(
+    pub(crate) fn verify_columns<W: BinaryField, E: BinaryField>(
         &self,
         root: &Digest,
         indices: &[usize],
@@ -194,40 +155,31 @@ impl ColumnVerifier {
     }
 }
 
-pub(crate) fn sample_spectra<M: QaField>(params: PcsParams, rng: &mut impl Rng) -> Vec<M> {
-    let mut bytes = [0; 16];
+pub(crate) fn sample_spectra<M: BinaryField>(params: PcsParams, rng: &mut impl Rng) -> Vec<M> {
     (params.cols()..params.encoded_cols())
-        .map(|_| {
-            rng.fill_bytes(&mut bytes[..M::NUM_BYTES]);
-            M::from_le_byte_iter(bytes.into_iter())
-        })
+        .map(|_| M::random(rng))
         .collect()
 }
 
-/// Retained witness, encoded columns, and Merkle data required to open a commitment.
+/// Retained witness, natural-order encoded parity columns, and Merkle tree required to open a commitment.
 pub struct CommitmentData<W, E> {
     pub(crate) witness: Vec<W>,
-    // The mixed-width path removes the widened systematic prefix.
-    encoded: Vec<E>,
+    /// Parity blocks only (`(inv_rate - 1) * cols * rows`) in natural column order `K..cK`.
+    parity: AlignedBuf<E>,
     tree: MerkleTree,
     params: PcsParams,
     code_id: Digest,
 }
 
-impl<W: QaField, E: QaField> CommitmentData<W, E> {
+impl<W: BinaryField, E: BinaryField> CommitmentData<W, E> {
     pub fn root(&self) -> Digest {
         self.tree.root()
     }
 
     pub(crate) fn open_columns(&self, indices: &[usize]) -> MainOpening<W, E> {
-        let parity_start = if W::NUM_BYTES == E::NUM_BYTES {
-            self.witness.len()
-        } else {
-            0
-        };
         self.tree.open_split(
             &self.witness,
-            &self.encoded[parity_start..],
+            &self.parity,
             self.params.rows(),
             indices,
             self.params.cap_log(),

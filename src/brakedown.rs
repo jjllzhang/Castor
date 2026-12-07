@@ -2,13 +2,14 @@
 
 use std::time::Instant;
 
-use p3_binary_qa::{QaEncoder, QaField};
-use p3_field::{Algebra, ExtensionField};
+use p3_maybe_rayon::prelude::*;
 use rand::Rng;
 
 use crate::commit::{Code, sample_spectra};
-use crate::merkle::stream_fields;
-use crate::poly::{dot, eq_table, evaluate, fold_rows};
+use crate::field::{BinaryField, EmbedInto};
+use crate::merkle::write_fields;
+use crate::poly::{dot, dot_pair, eq_table, evaluate, fold_rows};
+use crate::qa_encode::QaEncoder;
 use crate::{
     CastorError, ChallengeField as F, CommitmentData, Digest, EvalTimings, MainOpening, PcsParams,
     ProofSizeBreakdown, Transcript, VerifyTimings,
@@ -26,7 +27,7 @@ pub struct BrakedownProof<E = F, W = E> {
     pub columns: MainOpening<W, E>,
 }
 
-impl<E: QaField, W: QaField> BrakedownProof<E, W> {
+impl<E: BinaryField, W: BinaryField> BrakedownProof<E, W> {
     pub fn size(&self) -> ProofSizeBreakdown {
         ProofSizeBreakdown {
             row_combinations: 16 * (self.proximity_row.len() + self.evaluation_row.len()),
@@ -38,8 +39,8 @@ impl<E: QaField, W: QaField> BrakedownProof<E, W> {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.size().total_bytes());
-        stream_fields(&self.proximity_row, |bytes| out.extend_from_slice(bytes));
-        stream_fields(&self.evaluation_row, |bytes| out.extend_from_slice(bytes));
+        write_fields(&self.proximity_row, &mut out);
+        write_fields(&self.evaluation_row, &mut out);
         self.columns.write_bytes(&mut out);
         out
     }
@@ -47,9 +48,8 @@ impl<E: QaField, W: QaField> BrakedownProof<E, W> {
 
 impl<E, M> BrakedownQaPcs<E, M>
 where
-    E: QaField + ExtensionField<M>,
-    M: QaField,
-    F: Algebra<E> + Algebra<M>,
+    E: EmbedInto<F>,
+    M: EmbedInto<E> + EmbedInto<F>,
 {
     pub fn setup(params: PcsParams, rng: &mut impl Rng) -> Result<Self, CastorError> {
         Self::from_spectra(params, sample_spectra(params, rng))
@@ -64,13 +64,10 @@ where
         })
     }
 
-    pub fn commit<W: QaField>(
+    pub fn commit<W: EmbedInto<E>>(
         &self,
         witness: Vec<W>,
-    ) -> Result<(Digest, CommitmentData<W, E>), CastorError>
-    where
-        E: ExtensionField<W>,
-    {
+    ) -> Result<(Digest, CommitmentData<W, E>), CastorError> {
         self.code.commit(witness)
     }
 
@@ -82,14 +79,11 @@ where
     }
 
     /// Compute a claimed value before opening it.
-    pub fn evaluate<W: QaField>(
+    pub fn evaluate<W: EmbedInto<F>>(
         &self,
         data: &CommitmentData<W, E>,
         point: &[F],
-    ) -> Result<F, CastorError>
-    where
-        F: Algebra<W>,
-    {
+    ) -> Result<F, CastorError> {
         self.code.check_input(data, point)?;
         let (row_point, col_point) = point.split_at(self.code.verifier.params.log_rows());
         Ok(evaluate(
@@ -100,20 +94,17 @@ where
     }
 
     /// Open a known claim, accumulating both row combinations in one witness pass.
-    pub fn eval<W: QaField>(
+    pub fn eval<W: EmbedInto<F>>(
         &self,
         data: &CommitmentData<W, E>,
         point: &[F],
         y: F,
         transcript: &mut Transcript,
-    ) -> Result<(BrakedownProof<E, W>, EvalTimings), CastorError>
-    where
-        F: Algebra<W>,
-    {
+    ) -> Result<(BrakedownProof<E, W>, EvalTimings), CastorError> {
         self.code.check_input(data, point)?;
         self.code
             .verifier
-            .begin::<W, E>(transcript, b"brakedown/v1", &data.root(), point, y);
+            .begin::<W, E>(transcript, b"brakedown/v2", &data.root(), point, y);
         let start = Instant::now();
         let rho = transcript.fields(b"rho", self.code.verifier.params.rows());
         let (row_point, col_point) = point.split_at(self.code.verifier.params.log_rows());
@@ -134,7 +125,7 @@ where
         ))
     }
 
-    fn finish_open<W: QaField>(
+    fn finish_open<W: BinaryField>(
         &self,
         data: &CommitmentData<W, E>,
         transcript: &mut Transcript,
@@ -158,17 +149,14 @@ where
         (proof, start.elapsed())
     }
 
-    pub fn verify<W: QaField>(
+    pub fn verify<W: EmbedInto<F>>(
         &self,
         root: &Digest,
         point: &[F],
         y: F,
         proof: &BrakedownProof<E, W>,
         transcript: &mut Transcript,
-    ) -> Result<VerifyTimings, CastorError>
-    where
-        F: Algebra<W>,
-    {
+    ) -> Result<VerifyTimings, CastorError> {
         let params = self.code.verifier.params;
         if point.len() != params.ell()
             || proof.proximity_row.len() != params.cols()
@@ -183,7 +171,7 @@ where
 
         self.code
             .verifier
-            .begin::<W, E>(transcript, b"brakedown/v1", root, point, y);
+            .begin::<W, E>(transcript, b"brakedown/v2", root, point, y);
         let rho = transcript.fields(b"rho", params.rows());
         transcript.absorb_fields(b"proximity-row", &proof.proximity_row);
         transcript.absorb_fields(b"evaluation-row", &proof.evaluation_row);
@@ -196,28 +184,38 @@ where
         let main_authentication = start.elapsed();
 
         let start = Instant::now();
-        let u = self.challenge_rows.encode(&proof.proximity_row);
-        let w = self.challenge_rows.encode(&proof.evaluation_row);
+        let u = self.challenge_rows.encode_row(&proof.proximity_row);
+        let w = self.challenge_rows.encode_row(&proof.evaluation_row);
         let reencode = start.elapsed();
+
         let chi = eq_table(row_point);
         let rows = params.rows();
-        let evaluations = proof
+        let sys_cols = proof.columns.systematic.len() / rows;
+        let sys_ok = proof
             .columns
             .systematic
-            .chunks_exact(rows)
-            .map(|col| (dot(&rho, col), dot(&chi, col)))
-            .chain(
-                proof
-                    .columns
-                    .parity
-                    .chunks_exact(rows)
-                    .map(|col| (dot(&rho, col), dot(&chi, col))),
-            );
-        for (&j, (proximity, evaluation)) in indices.iter().zip(evaluations) {
-            if u[j] != proximity || w[j] != evaluation {
-                return Err(CastorError::InvalidProof("row encoding consistency"));
-            }
+            .par_chunks_exact(rows)
+            .zip(indices[..sys_cols].par_iter())
+            .all(|(col, &j)| {
+                let (proximity, evaluation) = dot_pair(&rho, &chi, col);
+                u[j] == proximity && w[j] == evaluation
+            });
+        if !sys_ok {
+            return Err(CastorError::InvalidProof("row encoding consistency"));
         }
+        let par_ok = proof
+            .columns
+            .parity
+            .par_chunks_exact(rows)
+            .zip(indices[sys_cols..].par_iter())
+            .all(|(col, &j)| {
+                let (proximity, evaluation) = dot_pair(&rho, &chi, col);
+                u[j] == proximity && w[j] == evaluation
+            });
+        if !par_ok {
+            return Err(CastorError::InvalidProof("row encoding consistency"));
+        }
+
         Ok(VerifyTimings {
             main_authentication,
             reencode,
@@ -229,30 +227,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p3_binary_field::{BinaryField16, BinaryField64, TowerLevel};
-    use p3_field::PrimeCharacteristicRing;
+    use crate::field::{F4Poly16, F4Poly64};
 
     #[test]
     fn mixed_witness_columns_use_native_width() {
         let params = PcsParams::new(8, 4, 2, 30, 2).unwrap();
-        let spectra: Vec<_> = (0..48)
-            .map(|i| BinaryField64::from_repr((i * 157 + 11) << 32))
+        let spectra: Vec<_> = (0..48u64)
+            .map(|i| F4Poly64::from_repr((i * 157 + 11) << 32))
             .collect();
         let pcs =
-            BrakedownQaPcs::<BinaryField64, BinaryField64>::from_spectra(params, spectra.clone())
-                .unwrap();
-        let wide = BrakedownQaPcs::<F, BinaryField64>::from_spectra(params, spectra).unwrap();
-        let witness: Vec<_> = (0..256)
-            .map(|i| BinaryField16::from_repr(i * 131 + 7))
+            BrakedownQaPcs::<F4Poly64, F4Poly64>::from_spectra(params, spectra.clone()).unwrap();
+        let wide = BrakedownQaPcs::<F, F4Poly64>::from_spectra(params, spectra).unwrap();
+        let witness: Vec<_> = (0..256u16)
+            .map(|i| F4Poly16::from_repr(i.wrapping_mul(131).wrapping_add(7)))
             .collect();
         let (root, mixed) = pcs.commit(witness.clone()).unwrap();
         let (promoted_root, promoted) = pcs
-            .commit_full(witness.iter().copied().map(BinaryField64::from).collect())
+            .commit_full(witness.iter().copied().map(EmbedInto::embed).collect())
             .unwrap();
         let (wide_root, wide_data) = wide
-            .commit_full(witness.iter().copied().map(F::from).collect())
+            .commit_full(witness.iter().copied().map(EmbedInto::embed).collect())
             .unwrap();
-        let z: Vec<_> = (0..8).map(|i| F::from_repr(97 * i + 18)).collect();
+        let z: Vec<_> = (0..8u128).map(|i| F::from_repr(97 * i + 18)).collect();
         let transcript = || Transcript::new(b"brakedown/test");
         let y = pcs.evaluate(&mixed, &z).unwrap();
         let (proof, _) = pcs.eval(&mixed, &z, y, &mut transcript()).unwrap();
@@ -300,7 +296,7 @@ mod tests {
                 .is_err()
         );
         let mut changed = proof.clone();
-        changed.columns.parity[0] += BinaryField64::ONE;
+        changed.columns.parity[0] += F4Poly64::ONE;
         assert!(
             pcs.verify(&root, &z, y, &changed, &mut transcript())
                 .is_err()
