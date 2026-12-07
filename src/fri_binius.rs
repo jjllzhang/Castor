@@ -1,18 +1,29 @@
 //! Additive RS folding with packet Merkle commitments and split-eq quadratic sumcheck.
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 use core::any::TypeId;
 use core::marker::PhantomData;
 
 use p3_maybe_rayon::prelude::*;
 
-use crate::alloc_util::uninit_huge_vec;
+use crate::alloc_util::{assume_init_vec, huge_uninit_vec, write_slice};
 use crate::cantor_ntt::{
     combine_and_fold_rounds, combine_cosets_into, encode, fold_packet, fold_rounds_128,
 };
-use crate::field::{BinaryField, EmbedInto, F4Poly128};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+use crate::field::F4Poly128;
+use crate::field::{BinaryField, EmbedInto};
 use crate::merkle::{MerkleTree, verify, write_fields};
 use crate::poly::{eq_points, eq_table};
-use crate::sumcheck::{fold_slice_inplace, fold_slice_into};
+use crate::sumcheck::{fold_slice_inplace, fold_slice_into, fold_slice_into_uninit};
 use crate::{CastorError, ChallengeField as F, Digest, MultiOpening, Transcript};
 
 /// Grouped FRI folding parameters. Queries count complete paths from the initial packets.
@@ -226,8 +237,7 @@ impl<M: EmbedInto<F>> FriBackend<M> {
 
         // Pack in coset-contiguous layout `[coset][param_idx][offset_in_coset]` so each coset's
         // `packet_size` elements per parameter are contiguous for zero-shuffle AVX-512 combining.
-        // SAFETY: `M` is POD and every coset slot is overwritten below.
-        let mut packed = unsafe { uninit_huge_vec::<M>(n * count) };
+        let mut packed = huge_uninit_vec::<M>(n * count);
         packed
             .par_chunks_exact_mut(leaf_width)
             .with_min_len(256)
@@ -236,10 +246,14 @@ impl<M: EmbedInto<F>> FriBackend<M> {
                 let src_off = c * packet_size;
                 for (p, word) in words.iter().enumerate() {
                     let dst_off = p * packet_size;
-                    coset_dst[dst_off..dst_off + packet_size]
-                        .copy_from_slice(&word[src_off..src_off + packet_size]);
+                    write_slice(
+                        &mut coset_dst[dst_off..dst_off + packet_size],
+                        &word[src_off..src_off + packet_size],
+                    );
                 }
             });
+        // SAFETY: Every coset slot in `packed` was written by `write_slice` above.
+        let packed = unsafe { assume_init_vec(packed) };
         let parameters = Encoded::new(packed, leaf_width);
         Ok(Self {
             verifier: FriVerifier {
@@ -275,8 +289,9 @@ impl<M: EmbedInto<F>> FriBackend<M> {
         accumulate_spectra(&mut message, spectra, &powers);
 
         // Split-eq quadratic sumcheck without allocating or folding `eq_table(point)`!
-        // Ping-pong between `message` and `scratch` (zero copy-back, MADV_HUGEPAGE).
-        let mut scratch = unsafe { uninit_huge_vec::<F>(message.len() / 2) };
+        // Lazily initialize ping-pong `scratch` on the first parallel fold (`half >= 4096`),
+        // backed by `MADV_HUGEPAGE` with zero pre-memset.
+        let mut scratch: Vec<F> = Vec::new();
         let mut msg_len = message.len();
         let mut in_msg = true;
         let mut eq_prefix = F::ONE;
@@ -304,7 +319,14 @@ impl<M: EmbedInto<F>> FriBackend<M> {
                 let half = msg_len / 2;
                 if half >= 4096 {
                     if in_msg {
-                        fold_slice_into(&message[..msg_len], &mut scratch[..half], r);
+                        if scratch.is_empty() {
+                            let mut uninit = huge_uninit_vec::<F>(half);
+                            fold_slice_into_uninit(&message[..msg_len], &mut uninit, r);
+                            // SAFETY: `fold_slice_into_uninit` initialized all `half` elements.
+                            scratch = unsafe { assume_init_vec(uninit) };
+                        } else {
+                            fold_slice_into(&message[..msg_len], &mut scratch[..half], r);
+                        }
                     } else {
                         fold_slice_into(&scratch[..msg_len], &mut message[..half], r);
                     }
@@ -893,6 +915,47 @@ mod tests {
             beta,
             &mut transcript(),
         );
+        backend
+            .verifier
+            .verify(
+                &data.root(),
+                &point,
+                &claims,
+                beta,
+                &proof,
+                &mut transcript(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn full_domain_f4poly16_fri_backend_complete() {
+        use crate::field::F4Poly16;
+
+        // `log_cols + log_blowup == 16 == F4Poly16::BITS` exercises the exact full-domain boundary.
+        let bits = 15;
+        let witness = values(23, 1 << bits);
+        let spectra: Vec<F4Poly16> = (0..(1u32 << bits))
+            .map(|i| F4Poly16::from_repr((i.wrapping_mul(251).wrapping_add(17)) as u16))
+            .collect();
+        let point = values(41, bits);
+        let beta = F::from_repr(12345);
+        let chi = eq_table(&point);
+        let claims = vec![dot(&chi, &witness), dot(&chi, &spectra)];
+        let backend = FriBackend::setup(
+            FriConfig {
+                log_blowup: 1,
+                fold_step: 3,
+                queries: 16,
+                cap_log: 2,
+            },
+            bits,
+            &spectra,
+        )
+        .unwrap();
+        let data = backend.commit(&witness);
+        let transcript = || Transcript::new(b"full-domain-f4poly16-fri");
+        let proof = backend.prove(&data, witness, &spectra, &point, beta, &mut transcript());
         backend
             .verifier
             .verify(

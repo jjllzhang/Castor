@@ -1,9 +1,11 @@
 //! Tensor kernels and L1-resident commutative top-down selector table builder for QA transforms.
 
+use core::mem::MaybeUninit;
+
 use p3_maybe_rayon::prelude::*;
 
 use crate::ChallengeField as F;
-use crate::alloc_util::uninit_huge_vec;
+use crate::alloc_util::{assume_init_vec, fill_uninit_slice, huge_uninit_vec};
 use crate::field::BinaryField;
 
 /// Multilinear extension of the forward QA transform matrix.
@@ -74,13 +76,12 @@ pub(crate) fn selector_tables(
         power *= tau;
     }
 
-    // SAFETY: `F` is POD and every 32 KiB chunk is zero-filled in L1 inside the parallel loop below.
-    let mut tables: Vec<Vec<F>> = (0..blocks)
-        .map(|_| unsafe { uninit_huge_vec(width) })
-        .collect();
+    let mut tables: Vec<Vec<MaybeUninit<F>>> =
+        (0..blocks).map(|_| huge_uninit_vec(width)).collect();
 
     // Flatten all `blocks * num_chunks` independent L1-resident chunk tasks into one parallel loop.
-    let mut chunk_slices: Vec<(usize, usize, &mut [F])> = Vec::with_capacity(blocks * num_chunks);
+    let mut chunk_slices: Vec<(usize, usize, &mut [MaybeUninit<F>])> =
+        Vec::with_capacity(blocks * num_chunks);
     for (b, table) in tables.iter_mut().enumerate() {
         for (c, slice) in table.chunks_exact_mut(chunk_size).enumerate() {
             chunk_slices.push((b, c, slice));
@@ -89,8 +90,8 @@ pub(crate) fn selector_tables(
 
     chunk_slices
         .into_par_iter()
-        .for_each(|(b, chunk_id, slice)| {
-            slice.fill(F::ZERO);
+        .for_each(|(b, chunk_id, uninit_slice)| {
+            let slice = fill_uninit_slice(uninit_slice, F::ZERO);
             let block_queries = &entries[b];
             if block_queries.is_empty() {
                 return;
@@ -105,6 +106,12 @@ pub(crate) fn selector_tables(
             }
             transpose_chunk_inplace(slice);
         });
+
+    // SAFETY: Every chunk in every table was initialized by `fill_uninit_slice` above.
+    let tables: Vec<Vec<F>> = tables
+        .into_iter()
+        .map(|t| unsafe { assume_init_vec(t) })
+        .collect();
 
     (tables, power)
 }
@@ -147,7 +154,7 @@ fn transpose_chunk_scalar(values: &mut [F]) {
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 unsafe fn transpose_chunk_avx512(values: &mut [F]) {
-    use crate::field::simd::avx512::{
+    use crate::field::simd::avx512_soa::{
         Soa512, aos_to_soa_128, butterfly_transpose_radix4_soa, butterfly_transpose_soa,
         soa_to_aos_128,
     };

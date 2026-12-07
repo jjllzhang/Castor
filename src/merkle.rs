@@ -1,9 +1,14 @@
 //! 16-way AVX-512 Keyed BLAKE3 Merkle trees with L1-resident subtree construction and shared multiproofs.
 
+use core::mem::MaybeUninit;
+
 use p3_maybe_rayon::prelude::*;
 
-use crate::alloc_util::AlignedBuf;
-use crate::blake3_simd::{derive_domain_key, hash_leaves_contiguous, hash_node_level, node_key};
+use crate::alloc_util::{AlignedBuf, slice_assume_init_ref};
+use crate::blake3_simd::{
+    derive_domain_key, hash_leaves_contiguous, hash_leaves_contiguous_uninit, hash_node_level,
+    hash_node_level_uninit, node_key,
+};
 use crate::field::BinaryField;
 
 pub use crate::blake3_simd::Digest;
@@ -91,9 +96,13 @@ impl<W: BinaryField, E: BinaryField> MainOpening<W, E> {
 }
 
 /// Build all internal levels `1..=subtree_log` of a single flat subtree block in L1 cache,
-/// given that `block[0..subtree_size]` already holds its leaf digests.
+/// given that `block[0..subtree_size]` has already been initialized with its leaf digests.
 #[inline]
-pub(crate) fn build_subtree_internal(nkey: &[u8; 32], block: &mut [Digest], subtree_size: usize) {
+pub(crate) unsafe fn build_subtree_internal(
+    nkey: &[u8; 32],
+    block: &mut [MaybeUninit<Digest>],
+    subtree_size: usize,
+) {
     debug_assert_eq!(block.len(), 2 * subtree_size);
     let mut src_off = 0;
     let mut len = subtree_size;
@@ -101,54 +110,62 @@ pub(crate) fn build_subtree_internal(nkey: &[u8; 32], block: &mut [Digest], subt
         let next_len = len >> 1;
         let dst_off = src_off + len;
         let (left, right) = block.split_at_mut(dst_off);
-        hash_node_level(nkey, &left[src_off..src_off + len], &mut right[..next_len]);
+        // SAFETY: `left[src_off..src_off + len]` was initialized by leaf hashing or the prior level.
+        let children = unsafe { slice_assume_init_ref(&left[src_off..src_off + len]) };
+        hash_node_level_uninit(nkey, children, &mut right[..next_len]);
         src_off = dst_off;
         len = next_len;
     }
-    block[2 * subtree_size - 1] = [0u8; 32];
+    block[2 * subtree_size - 1].write([0u8; 32]);
 }
 
 /// Hash `subtree_size` contiguous leaves of width `width` into `block[0..subtree_size]` and
-/// immediately build all `subtree_log` internal levels in L1 cache.
+/// immediately build all `subtree_log` internal levels in L1 cache, initializing all `2 * subtree_size` slots.
 #[inline]
 pub(crate) fn hash_and_build_subtree<F: BinaryField>(
     lkey: &[u8; 32],
     nkey: &[u8; 32],
     leaves_data: &[F],
     width: usize,
-    block: &mut [Digest],
+    block: &mut [MaybeUninit<Digest>],
 ) {
     let subtree_size = block.len() / 2;
     let leaf_bytes = width * F::NUM_BYTES;
-    hash_leaves_contiguous(
+    hash_leaves_contiguous_uninit(
         lkey,
         F::as_bytes(leaves_data),
         leaf_bytes,
         &mut block[..subtree_size],
     );
-    build_subtree_internal(nkey, block, subtree_size);
+    // SAFETY: `block[..subtree_size]` was just initialized by `hash_leaves_contiguous_uninit`.
+    unsafe {
+        build_subtree_internal(nkey, block, subtree_size);
+    }
 }
 
 impl MerkleTree {
-    /// Allocate an empty subtree arena for fused tree construction (`num_leaves` must be a power of 2).
+    /// Allocate an uninitialized subtree arena for fused tree construction (`num_leaves` must be a power of 2).
     pub(crate) fn allocate_arena(
         num_leaves: usize,
         subtree_log: usize,
-    ) -> (AlignedBuf<Digest>, usize) {
+    ) -> (AlignedBuf<MaybeUninit<Digest>>, usize) {
         assert!(num_leaves.is_power_of_two());
         let log_leaves = num_leaves.ilog2() as usize;
         let subtree_log = subtree_log.min(log_leaves);
-        // SAFETY: `Digest = [u8; 32]` is POD; every block is fully populated by `hash_and_build_subtree`.
-        let subtrees = unsafe { AlignedBuf::new_uninit(2 * num_leaves) };
+        let subtrees = AlignedBuf::<MaybeUninit<Digest>>::new_uninit(2 * num_leaves);
         (subtrees, subtree_log)
     }
 
     /// Finish a `MerkleTree` whose `subtrees` arena has had every subtree block populated.
-    pub(crate) fn finish_from_subtrees(
-        subtrees: AlignedBuf<Digest>,
+    ///
+    /// # Safety
+    /// Every element of `subtrees` must have been initialized (e.g., by `hash_and_build_subtree`).
+    pub(crate) unsafe fn finish_from_subtrees(
+        subtrees: AlignedBuf<MaybeUninit<Digest>>,
         num_leaves: usize,
         subtree_log: usize,
     ) -> Self {
+        let subtrees = unsafe { subtrees.assume_init() };
         let log_leaves = num_leaves.ilog2() as usize;
         let subtree_size = 1usize << subtree_log;
         let block_len = 2 * subtree_size;
@@ -198,7 +215,8 @@ impl MerkleTree {
                 hash_and_build_subtree(&lkey, &nkey, chunk, width, block);
             });
 
-        Self::finish_from_subtrees(subtrees, num_leaves, subtree_log)
+        // SAFETY: Every subtree block in `subtrees` was fully initialized above.
+        unsafe { Self::finish_from_subtrees(subtrees, num_leaves, subtree_log) }
     }
 
     pub(crate) fn new_split<W: BinaryField, E: BinaryField>(
@@ -235,7 +253,8 @@ impl MerkleTree {
                 hash_and_build_subtree(&par_key, &nkey, chunk, width, block);
             });
 
-        Self::finish_from_subtrees(subtrees, num_leaves, subtree_log)
+        // SAFETY: Both systematic and parity subtree arenas were fully initialized above.
+        unsafe { Self::finish_from_subtrees(subtrees, num_leaves, subtree_log) }
     }
 
     #[inline]

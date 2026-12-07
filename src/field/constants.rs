@@ -265,6 +265,7 @@ pub(crate) struct EmbedPlan<T: Copy, const IN_BYTES: usize, const OUT_BYTES: usi
     pub(crate) bytes: [[T; 256]; IN_BYTES],
     /// `gfni[out_byte][in_byte]` is the 8×8 bit matrix for `vgf2p8affineqb` mapping
     /// input byte `in_byte` to output byte `out_byte`.
+    #[allow(dead_code)]
     pub(crate) gfni: [[u64; IN_BYTES]; OUT_BYTES],
 }
 

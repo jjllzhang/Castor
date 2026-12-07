@@ -1,11 +1,25 @@
 //! Cubic spectral sumcheck with AVX-512 deferred reduction and fused bind+measure rounds.
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 use core::any::TypeId;
+use core::mem::MaybeUninit;
 
 use p3_maybe_rayon::prelude::*;
 
-use crate::alloc_util::uninit_huge_vec;
-use crate::field::{BinaryField, EmbedInto, F4Poly128};
+use crate::alloc_util::{
+    assume_init_vec, huge_uninit_vec, slice_as_uninit_mut, slice_assume_init_ref,
+};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+use crate::field::F4Poly128;
+use crate::field::{BinaryField, EmbedInto};
 use crate::tensor_kernel::inverse_factors;
 use crate::{ChallengeField as F, Transcript};
 
@@ -46,16 +60,22 @@ pub(crate) fn fold_table(table: &[F], point: F) -> Vec<F> {
     out
 }
 
-/// Fold `src` (length `2 * dst.len()`) into `dst` with AVX-512 (parallel for large tables).
-pub(crate) fn fold_slice_into(src: &[F], dst: &mut [F], point: F) {
+/// Fold `src` (length `2 * dst.len()`) into uninitialized `dst` with AVX-512 (parallel for large tables).
+pub(crate) fn fold_slice_into_uninit(src: &[F], dst: &mut [MaybeUninit<F>], point: F) {
     debug_assert_eq!(src.len(), 2 * dst.len());
     if dst.len() >= 4096 {
         dst.par_chunks_mut(2048)
             .zip(src.par_chunks_exact(4096))
-            .for_each(|(d, s)| fold_chunk(s, d, point));
+            .for_each(|(d, s)| fold_chunk_uninit(s, d, point));
     } else {
-        fold_chunk(src, dst, point);
+        fold_chunk_uninit(src, dst, point);
     }
+}
+
+/// Fold `src` (length `2 * dst.len()`) into `dst` with AVX-512 (parallel for large tables).
+pub(crate) fn fold_slice_into(src: &[F], dst: &mut [F], point: F) {
+    // SAFETY: `fold_slice_into_uninit` only writes initialized `F` values.
+    fold_slice_into_uninit(src, unsafe { slice_as_uninit_mut(dst) }, point);
 }
 
 /// Fold `table[..2*half]` in-place into `table[..half]` (used by FRI sumcheck).
@@ -105,7 +125,7 @@ pub(crate) fn fold_slice_inplace(table: &mut [F], point: F) {
 }
 
 #[inline]
-fn fold_chunk(src: &[F], dst: &mut [F], point: F) {
+fn fold_chunk_uninit(src: &[F], dst: &mut [MaybeUninit<F>], point: F) {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -130,16 +150,16 @@ fn fold_chunk(src: &[F], dst: &mut [F], point: F) {
                 let od = _mm512_permutex2var_epi64(z0, idx_odd, z1);
                 let diff = _mm512_xor_si512(ev, od);
                 let folded = _mm512_xor_si512(ev, mul_128x4_prepped(diff, r, rs));
-                store_128x4(d.as_mut_ptr(), folded);
+                store_128x4(d.as_mut_ptr().cast::<F4Poly128>(), folded);
             }
         }
         for (d, pair) in dt.iter_mut().zip(st.chunks_exact(2)) {
-            *d = pair[0] + point * (pair[0] + pair[1]);
+            d.write(pair[0] + point * (pair[0] + pair[1]));
         }
         return;
     }
     for (d, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
-        *d = pair[0] + point * (pair[0] + pair[1]);
+        d.write(pair[0] + point * (pair[0] + pair[1]));
     }
 }
 
@@ -493,16 +513,16 @@ fn measure_round0<M: EmbedInto<F>>(
 
 /// Fused `bind(r_prev)` (folding `2*m -> m`) + `measure(axis)` (on `m` elements) in ONE memory pass!
 ///
-/// Writes folded tables of length `m` into `dst_*` while computing `CubicMessage` in registers.
+/// Initializes all `m` elements of each `dst_*` buffer while computing `CubicMessage` in registers.
 #[allow(clippy::too_many_arguments)]
 fn fused_bind_and_measure<M: EmbedInto<F>>(
     r_prev: F,
     src_w: &[F],
-    dst_w: &mut [F],
+    dst_w: &mut [MaybeUninit<F>],
     src_sel: &[&[F]],
-    dst_sel: &mut [&mut [F]],
+    dst_sel: &mut [&mut [MaybeUninit<F>]],
     src_spec: &[&[M]],
-    dst_spec: &mut [&mut [F]],
+    dst_spec: &mut [&mut [MaybeUninit<F>]],
     factors: &[[F; 2]],
     prefix: F,
 ) -> CubicMessage {
@@ -515,20 +535,28 @@ fn fused_bind_and_measure<M: EmbedInto<F>>(
 
     if m < 8 {
         // Small tail (`m == 2` or `m == 4`): fold then measure in scalar.
-        fold_chunk(src_w, dst_w, r_prev);
+        fold_chunk_uninit(src_w, dst_w, r_prev);
         for (s, d) in src_sel.iter().zip(dst_sel.iter_mut()) {
-            fold_chunk(s, d, r_prev);
+            fold_chunk_uninit(s, d, r_prev);
         }
         for (s, d) in src_spec.iter().zip(dst_spec.iter_mut()) {
             for (dst_val, pair) in d.iter_mut().zip(s.chunks_exact(2)) {
                 let a0 = pair[0].embed();
                 let a1 = pair[1].embed();
-                *dst_val = a0 + r_prev * (a0 + a1);
+                dst_val.write(a0 + r_prev * (a0 + a1));
             }
         }
-        let sel_refs: Vec<&[F]> = dst_sel.iter().map(|s| &**s).collect();
-        let spec_refs: Vec<&[F]> = dst_spec.iter().map(|s| &**s).collect();
-        return measure_scalar_f(dst_w, &sel_refs, &spec_refs, tail, d0, dw);
+        // SAFETY: Every element of `dst_w`, `dst_sel`, and `dst_spec` was just initialized above.
+        let w_ref = unsafe { slice_assume_init_ref(dst_w) };
+        let sel_refs: Vec<&[F]> = dst_sel
+            .iter()
+            .map(|s| unsafe { slice_assume_init_ref(s) })
+            .collect();
+        let spec_refs: Vec<&[F]> = dst_spec
+            .iter()
+            .map(|s| unsafe { slice_assume_init_ref(s) })
+            .collect();
+        return measure_scalar_f(w_ref, &sel_refs, &spec_refs, tail, d0, dw);
     }
 
     let inner_bits = (tail.len() / 2).max(2);
@@ -539,14 +567,14 @@ fn fused_bind_and_measure<M: EmbedInto<F>>(
     let tile_in = 2 * tile_out; // input elements per outer tile (multiple of 16)
 
     // Raw pointers for disjoint per-tile writes into `dst_*`.
-    let dst_w_ptr = dst_w.as_mut_ptr() as usize;
+    let dst_w_ptr = dst_w.as_mut_ptr().cast::<F>() as usize;
     let dst_sel_ptrs: Vec<usize> = dst_sel
         .iter_mut()
-        .map(|s| s.as_mut_ptr() as usize)
+        .map(|s| s.as_mut_ptr().cast::<F>() as usize)
         .collect();
     let dst_spec_ptrs: Vec<usize> = dst_spec
         .iter_mut()
-        .map(|s| s.as_mut_ptr() as usize)
+        .map(|s| s.as_mut_ptr().cast::<F>() as usize)
         .collect();
 
     let eval_tile = |(tile, &factor): (usize, &F)| -> [F; 3] {
@@ -958,31 +986,26 @@ pub(crate) fn prove<M: EmbedInto<F>>(
         };
     }
 
-    // Ping-pong buffers allocated ONCE (`n/2` and `n/4`) with MADV_HUGEPAGE and zero pre-memset.
-    // SAFETY: `F` is POD and every active slot is completely written before being read.
+    // Round 1: allocate `n/2` ping-pong buffers via `MaybeUninit`, fill every slot in Round 1,
+    // and promote to initialized `Vec<F>` with zero pre-memset.
     let half = n / 2;
-    let mut w_a = unsafe { uninit_huge_vec(half) };
-    let mut w_b = unsafe { uninit_huge_vec(half / 2) };
-    let mut sel_b: Vec<Vec<F>> = (0..selectors.len())
-        .map(|_| unsafe { uninit_huge_vec(half) })
+    let mut w_a_uninit = huge_uninit_vec::<F>(half);
+    let mut sel_b_uninit: Vec<Vec<MaybeUninit<F>>> = (0..selectors.len())
+        .map(|_| huge_uninit_vec(half))
         .collect();
-    let mut spec_a: Vec<Vec<F>> = (0..num_spec)
-        .map(|_| unsafe { uninit_huge_vec(half) })
-        .collect();
-    let mut spec_b: Vec<Vec<F>> = (0..num_spec)
-        .map(|_| unsafe { uninit_huge_vec(half / 2) })
-        .collect();
+    let mut spec_a_uninit: Vec<Vec<MaybeUninit<F>>> =
+        (0..num_spec).map(|_| huge_uninit_vec(half)).collect();
 
-    // Round 1: fused bind(r_0) from borrowed `(witness, selectors, spectra_chunks)` -> `(w_a, sel_b, spec_a)` + measure(1)!
     {
         let src_sel_refs: Vec<&[F]> = selectors.iter().map(|s| s.as_slice()).collect();
-        let mut dst_sel_refs: Vec<&mut [F]> = sel_b.iter_mut().map(|s| s.as_mut_slice()).collect();
-        let mut dst_spec_refs: Vec<&mut [F]> =
-            spec_a.iter_mut().map(|s| s.as_mut_slice()).collect();
+        let mut dst_sel_refs: Vec<&mut [MaybeUninit<F>]> =
+            sel_b_uninit.iter_mut().map(|s| s.as_mut_slice()).collect();
+        let mut dst_spec_refs: Vec<&mut [MaybeUninit<F>]> =
+            spec_a_uninit.iter_mut().map(|s| s.as_mut_slice()).collect();
         let msg1 = fused_bind_and_measure(
             r_prev,
             witness,
-            &mut w_a,
+            &mut w_a_uninit,
             &src_sel_refs,
             &mut dst_sel_refs,
             &spectra_chunks,
@@ -996,25 +1019,81 @@ pub(crate) fn prove<M: EmbedInto<F>>(
         point.push(r_prev);
     }
 
-    // Current active buffers after Round 1: `w_a` (len `half`), `sel_b` (len `half`), `spec_a` (len `half`).
-    // Track parity of ping-pong slot: `in_a == true` means active is `(w_a, sel_b, spec_a)`,
-    // `in_a == false` means active is `(w_b, selectors, spec_b)`.
+    // SAFETY: Round 1 initialized all `half` elements of `w_a_uninit`, `sel_b_uninit`, and `spec_a_uninit`.
+    let mut w_a = unsafe { assume_init_vec(w_a_uninit) };
+    let mut sel_b: Vec<Vec<F>> = sel_b_uninit
+        .into_iter()
+        .map(|v| unsafe { assume_init_vec(v) })
+        .collect();
+    let mut spec_a: Vec<Vec<F>> = spec_a_uninit
+        .into_iter()
+        .map(|v| unsafe { assume_init_vec(v) })
+        .collect();
+
+    // Round 2 (when `bits >= 3`): allocate `n/4` ping-pong buffers via `MaybeUninit`, fill every
+    // slot in Round 2, and promote to initialized `Vec<F>`.
+    let mut w_b: Vec<F> = Vec::new();
+    let mut spec_b: Vec<Vec<F>> = Vec::new();
     let mut cur_len = half;
     let mut in_a = true;
 
-    for axis in 2..bits {
+    if bits >= 3 {
+        let next_len = cur_len / 2;
+        let mut w_b_uninit = huge_uninit_vec::<F>(next_len);
+        let mut spec_b_uninit: Vec<Vec<MaybeUninit<F>>> =
+            (0..num_spec).map(|_| huge_uninit_vec(next_len)).collect();
+        {
+            let src_sel_refs: Vec<&[F]> = sel_b.iter().map(|s| &s[..cur_len]).collect();
+            let mut dst_sel_refs: Vec<&mut [MaybeUninit<F>]> = selectors
+                .iter_mut()
+                .map(|s| unsafe { slice_as_uninit_mut(&mut s[..next_len]) })
+                .collect();
+            let src_spec_refs: Vec<&[F]> = spec_a.iter().map(|s| &s[..cur_len]).collect();
+            let mut dst_spec_refs: Vec<&mut [MaybeUninit<F>]> =
+                spec_b_uninit.iter_mut().map(|s| s.as_mut_slice()).collect();
+            let msg = fused_bind_and_measure(
+                r_prev,
+                &w_a[..cur_len],
+                &mut w_b_uninit,
+                &src_sel_refs,
+                &mut dst_sel_refs,
+                &src_spec_refs,
+                &mut dst_spec_refs,
+                &factors[2..],
+                prefix,
+            );
+            r_prev = challenge(msg, transcript);
+            prefix *= factors[2][0] + r_prev * (factors[2][0] + factors[2][1]);
+            messages.push(msg);
+            point.push(r_prev);
+        }
+        // SAFETY: Round 2 initialized all `next_len` elements of `w_b_uninit` and `spec_b_uninit`.
+        w_b = unsafe { assume_init_vec(w_b_uninit) };
+        spec_b = spec_b_uninit
+            .into_iter()
+            .map(|v| unsafe { assume_init_vec(v) })
+            .collect();
+        cur_len = next_len;
+        in_a = false;
+    }
+
+    for axis in 3..bits {
         let next_len = cur_len / 2;
         let msg = if in_a {
             let src_sel_refs: Vec<&[F]> = sel_b.iter().map(|s| &s[..cur_len]).collect();
-            let mut dst_sel_refs: Vec<&mut [F]> =
-                selectors.iter_mut().map(|s| &mut s[..next_len]).collect();
+            let mut dst_sel_refs: Vec<&mut [MaybeUninit<F>]> = selectors
+                .iter_mut()
+                .map(|s| unsafe { slice_as_uninit_mut(&mut s[..next_len]) })
+                .collect();
             let src_spec_refs: Vec<&[F]> = spec_a.iter().map(|s| &s[..cur_len]).collect();
-            let mut dst_spec_refs: Vec<&mut [F]> =
-                spec_b.iter_mut().map(|s| &mut s[..next_len]).collect();
+            let mut dst_spec_refs: Vec<&mut [MaybeUninit<F>]> = spec_b
+                .iter_mut()
+                .map(|s| unsafe { slice_as_uninit_mut(&mut s[..next_len]) })
+                .collect();
             fused_bind_and_measure(
                 r_prev,
                 &w_a[..cur_len],
-                &mut w_b[..next_len],
+                unsafe { slice_as_uninit_mut(&mut w_b[..next_len]) },
                 &src_sel_refs,
                 &mut dst_sel_refs,
                 &src_spec_refs,
@@ -1024,15 +1103,19 @@ pub(crate) fn prove<M: EmbedInto<F>>(
             )
         } else {
             let src_sel_refs: Vec<&[F]> = selectors.iter().map(|s| &s[..cur_len]).collect();
-            let mut dst_sel_refs: Vec<&mut [F]> =
-                sel_b.iter_mut().map(|s| &mut s[..next_len]).collect();
+            let mut dst_sel_refs: Vec<&mut [MaybeUninit<F>]> = sel_b
+                .iter_mut()
+                .map(|s| unsafe { slice_as_uninit_mut(&mut s[..next_len]) })
+                .collect();
             let src_spec_refs: Vec<&[F]> = spec_b.iter().map(|s| &s[..cur_len]).collect();
-            let mut dst_spec_refs: Vec<&mut [F]> =
-                spec_a.iter_mut().map(|s| &mut s[..next_len]).collect();
+            let mut dst_spec_refs: Vec<&mut [MaybeUninit<F>]> = spec_a
+                .iter_mut()
+                .map(|s| unsafe { slice_as_uninit_mut(&mut s[..next_len]) })
+                .collect();
             fused_bind_and_measure(
                 r_prev,
                 &w_b[..cur_len],
-                &mut w_a[..next_len],
+                unsafe { slice_as_uninit_mut(&mut w_a[..next_len]) },
                 &src_sel_refs,
                 &mut dst_sel_refs,
                 &src_spec_refs,
@@ -1095,7 +1178,7 @@ fn challenge(message: CubicMessage, transcript: &mut Transcript) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::F4Poly64;
+    use crate::field::{F4Poly64, F4Poly128};
     use crate::tensor_kernel::inverse_kernel;
     use rand::{SeedableRng, rngs::StdRng};
 

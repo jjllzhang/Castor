@@ -639,9 +639,18 @@ pub(crate) mod avx512 {
         }
     }
 
-    // ========================================================================
-    // SoA (A, B) 2-ZMM Butterfly Kernels (0.5 ALU ops per 128-bit element!)
-    // ========================================================================
+    #[cfg(test)]
+    #[allow(unused_imports)]
+    pub(crate) use super::avx512_soa::*;
+}
+
+// ============================================================================
+// Pure AVX-512F/BW SoA (A, B) 2-ZMM Butterfly Kernels (no VPCLMULQDQ needed)
+// ============================================================================
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+pub(crate) mod avx512_soa {
+    use core::arch::x86_64::*;
 
     /// Two ZMM registers holding split bit planes `(A, B)`:
     /// - `F4Poly128`: 8 elements (u64 planes)
@@ -775,6 +784,7 @@ pub(crate) mod avx512 {
     }
 
     /// 32-bit AoS <-> SoA using AVX-512BW `vpermt2w`.
+    #[cfg(target_feature = "avx512bw")]
     #[inline(always)]
     pub(crate) unsafe fn aos_to_soa_32(v0: __m512i, v1: __m512i) -> Soa512 {
         const EVEN: [u16; 32] = {
@@ -805,6 +815,7 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[cfg(target_feature = "avx512bw")]
     #[inline(always)]
     pub(crate) unsafe fn soa_to_aos_32(s: Soa512) -> (__m512i, __m512i) {
         const LO: [u16; 32] = {

@@ -1,7 +1,7 @@
 //! Hugepage-advised aligned buffers and non-temporal streaming copies for large PCS buffers.
 
 use core::alloc::Layout;
-use core::mem::{align_of, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::slice;
@@ -14,8 +14,8 @@ unsafe extern "C" {
 }
 
 /// Advise the Linux kernel to back the page-aligned interior of `[ptr, ptr + bytes)` with
-/// 2 MiB Transparent Huge Pages (`MADV_HUGEPAGE = 14`), dramatically reducing minor page
-/// faults and STLB misses on large PCS codewords, Merkle arenas, and sumcheck tables.
+/// 2 MiB Transparent Huge Pages (`MADV_HUGEPAGE = 14`), reducing minor page faults and
+/// STLB misses on large PCS codewords, Merkle arenas, and sumcheck tables.
 #[inline]
 pub(crate) fn advise_hugepage(ptr: *mut u8, bytes: usize) {
     #[cfg(target_os = "linux")]
@@ -34,23 +34,73 @@ pub(crate) fn advise_hugepage(ptr: *mut u8, bytes: usize) {
     let _ = (ptr, bytes);
 }
 
-/// Allocate a `Vec<T>` of length `len` whose backing memory has been advised with `MADV_HUGEPAGE`,
-/// bypassing single-threaded zero-fill.
-///
-/// # Safety
-/// - `T` must be a plain-old-data type with no drop glue and where every bit pattern is valid.
-/// - Caller must initialize every element before reading it (or only pass to routines that
-///   overwrite every element).
+/// Allocate a `Vec<MaybeUninit<T>>` of length `len` whose backing memory has been advised with
+/// `MADV_HUGEPAGE`, bypassing single-threaded zero-fill while remaining sound under Rust's
+/// initialization rules.
 #[inline]
-pub(crate) unsafe fn uninit_huge_vec<T: Copy>(len: usize) -> Vec<T> {
-    let mut v = Vec::<T>::with_capacity(len);
+pub(crate) fn huge_uninit_vec<T: Copy>(len: usize) -> Vec<MaybeUninit<T>> {
+    let mut v = Vec::<MaybeUninit<T>>::with_capacity(len);
     let bytes = len.saturating_mul(size_of::<T>());
     advise_hugepage(v.as_mut_ptr().cast::<u8>(), bytes);
-    // SAFETY: Caller upholds POD validity and full initialization before read.
+    // SAFETY: `MaybeUninit<T>` requires no initialization and `v.capacity() >= len`.
     unsafe {
         v.set_len(len);
     }
     v
+}
+
+/// Convert a fully initialized `Vec<MaybeUninit<T>>` into `Vec<T>` with zero copying.
+///
+/// # Safety
+/// Every element of `v` must have been initialized.
+#[inline]
+pub(crate) unsafe fn assume_init_vec<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
+    let mut v = ManuallyDrop::new(v);
+    let ptr = v.as_mut_ptr().cast::<T>();
+    let len = v.len();
+    let cap = v.capacity();
+    // SAFETY: `MaybeUninit<T>` has identical layout to `T` and caller guarantees full init.
+    unsafe { Vec::from_raw_parts(ptr, len, cap) }
+}
+
+/// Copy `src` into an uninitialized slice `dst` and return it as an initialized mutable slice.
+#[inline]
+pub(crate) fn write_slice<'a, T: Copy>(dst: &'a mut [MaybeUninit<T>], src: &[T]) -> &'a mut [T] {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: `MaybeUninit<T>` has identical layout to `T`; slices are disjoint and equal length.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<T>(), src.len());
+        slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<T>(), dst.len())
+    }
+}
+
+/// Fill an uninitialized slice with `value` and return it as an initialized mutable slice.
+#[inline]
+pub(crate) fn fill_uninit_slice<T: Copy>(dst: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
+    dst.fill(MaybeUninit::new(value));
+    // SAFETY: Every element of `dst` was just initialized with `value`.
+    unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<T>(), dst.len()) }
+}
+
+/// View a fully initialized `&[MaybeUninit<T>]` as `&[T]`.
+///
+/// # Safety
+/// Every element of `slice` must have been initialized.
+#[inline]
+pub(crate) unsafe fn slice_assume_init_ref<T>(s: &[MaybeUninit<T>]) -> &[T] {
+    // SAFETY: `MaybeUninit<T>` has identical layout to `T` and caller guarantees full init.
+    unsafe { slice::from_raw_parts(s.as_ptr().cast::<T>(), s.len()) }
+}
+
+/// Reinterpret an initialized `&mut [T]` as `&mut [MaybeUninit<T>]` for write-only kernels.
+///
+/// # Safety
+/// The callee must never write uninitialized values into the returned slice.
+#[inline]
+pub(crate) unsafe fn slice_as_uninit_mut<T>(s: &mut [T]) -> &mut [MaybeUninit<T>] {
+    // SAFETY: `MaybeUninit<T>` has identical layout to `T`; caller ensures only initialized `T`
+    // values are written through the returned slice.
+    unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<MaybeUninit<T>>(), s.len()) }
 }
 
 /// 64-byte (or 4096-byte for `>= 2 MiB`) aligned heap buffer backed by `MADV_HUGEPAGE` on Linux.
@@ -67,13 +117,9 @@ pub(crate) struct AlignedBuf<T> {
 unsafe impl<T: Send> Send for AlignedBuf<T> {}
 unsafe impl<T: Sync> Sync for AlignedBuf<T> {}
 
-impl<T: Copy> AlignedBuf<T> {
+impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
     /// Allocate an uninitialized aligned buffer of `len` elements with `MADV_HUGEPAGE`.
-    ///
-    /// # Safety
-    /// - `T` must be a POD type where every bit pattern is valid.
-    /// - Caller must initialize every element before reading it.
-    pub(crate) unsafe fn new_uninit(len: usize) -> Self {
+    pub(crate) fn new_uninit(len: usize) -> Self {
         if len == 0 || size_of::<T>() == 0 {
             return Self {
                 ptr: NonNull::dangling(),
@@ -91,13 +137,29 @@ impl<T: Copy> AlignedBuf<T> {
         };
         let layout = Layout::from_size_align(bytes, align).expect("invalid AlignedBuf layout");
         let raw = unsafe { std::alloc::alloc(layout) };
-        let Some(ptr) = NonNull::new(raw.cast::<T>()) else {
+        let Some(ptr) = NonNull::new(raw.cast::<MaybeUninit<T>>()) else {
             std::alloc::handle_alloc_error(layout);
         };
         advise_hugepage(raw, bytes);
         Self { ptr, len, align }
     }
 
+    /// Convert this buffer into an initialized `AlignedBuf<T>` with zero copying.
+    ///
+    /// # Safety
+    /// Every element in `0..self.len` must have been initialized.
+    #[inline]
+    pub(crate) unsafe fn assume_init(self) -> AlignedBuf<T> {
+        let me = ManuallyDrop::new(self);
+        AlignedBuf {
+            ptr: me.ptr.cast::<T>(),
+            len: me.len,
+            align: me.align,
+        }
+    }
+}
+
+impl<T> AlignedBuf<T> {
     #[inline]
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr.as_ptr()
