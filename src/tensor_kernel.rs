@@ -40,7 +40,6 @@ pub(crate) fn inverse_factors(output: &[F]) -> Vec<[F; 2]> {
 
 /// Add `∑_p weights[p] * D̃(points[p], ·)` into `h0` (length `1 << log_cols`) in a single
 /// L1-tiled parallel pass using AVX-512 deferred reduction.
-#[allow(dead_code)]
 pub(crate) fn add_scaled_inverse_kernels(h0: &mut [F], points: &[&[F]], weights: &[F]) {
     assert_eq!(points.len(), weights.len());
     if points.is_empty() {

@@ -892,7 +892,7 @@ fn transform_dispatch<T: BinaryField, const FORWARD: bool>(values: &mut [T], wid
             let slice128 = unsafe {
                 core::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<F4Poly128>(), n)
             };
-            // Parallelize across L2-sized chunks for large 1D vectors (e.g., Quasar spectrum `2^19`).
+            // Parallelize across L2-sized chunks for large 1D vectors (e.g., `2^19`-element spectrum).
             if n >= 32768 {
                 const CHUNK: usize = 8192; // 128 KiB per chunk (L2-hot!)
                 slice128
@@ -1296,7 +1296,7 @@ where
         (parity, tree)
     }
 
-    /// Row-blocked natural-order path (tall matrices like Brakedown `4096×4096`, and small matrices).
+    /// Row-blocked natural-order path (tall or small matrices).
     fn encode_and_commit_row_blocked<W: EmbedInto<E>>(
         &self,
         witness: &[W],

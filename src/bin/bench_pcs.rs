@@ -4,9 +4,9 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use castor::{
-    BinaryField, ChallengeField as F, EmbedInto, EvalTimings, F4Poly16, F4Poly32, F4Poly64,
-    FriConfig, JohnsonRadiusMode, PcsParams, ProofSizeBreakdown, ProximityBudget, QuasarQaPcs,
-    Transcript, VerifyTimings,
+    BinaryField, CastorCommitment, CastorPcs, CastorSecurityBudget, ChallengeField as F,
+    CommitTimings, EmbedInto, EvalTimings, F4Poly16, F4Poly32, F4Poly64, JohnsonRadiusMode,
+    PcsParams, ProofSizeBreakdown, ProximityBudget, RsBeepConfig, Transcript, VerifyTimings,
 };
 use clap::{Parser, ValueEnum};
 use rand::{SeedableRng, rngs::StdRng};
@@ -27,7 +27,7 @@ impl From<RadiusMode> for JohnsonRadiusMode {
 }
 
 #[derive(Parser)]
-#[command(about = "Benchmark QA multilinear commitments and authenticated evaluations")]
+#[command(about = "Benchmark Castor QA + RS-BEEP multilinear polynomial commitments")]
 struct Args {
     #[arg(long, default_value_t = 20)]
     m: usize,
@@ -37,6 +37,7 @@ struct Args {
     c: usize,
     #[arg(long, default_value_t = 32)]
     witness_bits: usize,
+    /// Optional explicit outer relative distance; auto-derived when omitted.
     #[arg(long)]
     delta: Option<f64>,
     #[arg(long, value_enum, default_value = "endpoint")]
@@ -49,14 +50,21 @@ struct Args {
     outer_tags: Option<usize>,
     #[arg(long, default_value_t = 0)]
     main_cap_log: usize,
-    #[arg(long, default_value_t = 1)]
-    fri_log_blowup: usize,
+    #[arg(long, default_value_t = 3)]
+    rs_log_blowup: usize,
+    #[arg(long, default_value_t = 3)]
+    rs_log_interleave: usize,
+    #[arg(long, default_value_t = 7)]
+    rs_max_final_log: usize,
     #[arg(long, default_value_t = 2)]
-    fri_fold_step: usize,
-    #[arg(long, default_value_t = 320)]
-    fri_queries: usize,
+    rs_prelock: usize,
+    #[arg(long, default_value_t = 5)]
+    rs_step_tags: usize,
+    /// Optional explicit per-stage RS-BEEP query count; auto-derived from --rbr-bits when omitted.
+    #[arg(long)]
+    rs_queries: Option<usize>,
     #[arg(long, default_value_t = 0)]
-    fri_cap_log: usize,
+    rs_cap_log: usize,
     #[arg(long, default_value_t = 8)]
     threads: usize,
     #[arg(long, default_value_t = 1)]
@@ -71,13 +79,17 @@ fn samples<W: BinaryField>(rng: &mut StdRng, count: usize) -> Vec<W> {
     (0..count).map(|_| W::random(rng)).collect()
 }
 
-fn geometry(args: &Args) -> Result<(PcsParams, ProximityBudget), Box<dyn Error>> {
+fn build_config(
+    args: &Args,
+) -> Result<(PcsParams, RsBeepConfig, CastorSecurityBudget), Box<dyn Error>> {
     if args.r + 2 > args.m {
         return Err("at least two column variables are required".into());
     }
-    let budget = ProximityBudget::derive(
+    let log_cols = args.m - args.r;
+    let log_inv_rate = args.c.ilog2() as usize;
+    let outer = ProximityBudget::derive(
         args.r,
-        args.m - args.r,
+        log_cols,
         args.c,
         args.radius_mode.into(),
         args.rbr_bits,
@@ -86,17 +98,40 @@ fn geometry(args: &Args) -> Result<(PcsParams, ProximityBudget), Box<dyn Error>>
     let params = PcsParams::new(
         args.m,
         args.r,
-        args.c.ilog2() as usize,
-        args.queries.unwrap_or(budget.queries),
-        args.outer_tags.unwrap_or(budget.outer_tags),
+        log_inv_rate,
+        args.queries.unwrap_or(outer.queries),
+        args.outer_tags.unwrap_or(outer.outer_tags),
         args.main_cap_log,
     )?;
-    Ok((params, budget))
+    let mut inner = RsBeepConfig {
+        log_blowup: args.rs_log_blowup,
+        log_interleave: args.rs_log_interleave,
+        max_final_log_size: args.rs_max_final_log,
+        prelock_points: args.rs_prelock,
+        step_tags: args.rs_step_tags,
+        queries: args.rs_queries.unwrap_or(1),
+        cap_log: args.rs_cap_log,
+    };
+    if args.rs_queries.is_none() {
+        inner.queries = inner.derive_queries(log_cols, log_inv_rate, args.rbr_bits)?;
+    }
+    let budget = CastorSecurityBudget::compute(params, outer, inner)?;
+    Ok((params, inner, budget))
 }
 
-fn print_config(args: &Args, params: PcsParams, budget: ProximityBudget) {
+fn print_config(
+    args: &Args,
+    params: PcsParams,
+    inner: RsBeepConfig,
+    budget: &CastorSecurityBudget,
+) {
+    let delta_src = if args.delta.is_some() {
+        "explicit"
+    } else {
+        "auto"
+    };
     println!(
-        "\nQuasar | m={} N={} h={} K={} c={} L={} | threads={} seed={}",
+        "\nCastor | m={} N={} rows={} cols={} c={} L={} | threads={} seed={}",
         params.ell(),
         params.num_values(),
         params.rows(),
@@ -107,29 +142,46 @@ fn print_config(args: &Args, params: PcsParams, budget: ProximityBudget) {
         args.seed
     );
     println!(
-        "  field bits  witness={} commitment=128 challenge=128",
+        "  field bits  witness={} multiplier=128 challenge=128",
         args.witness_bits
     );
     println!(
-        "  bounds  mode={:?} delta={:.5} d={} e={} L={} s={} u={} outer_rbr_bits={:.3} setup_bits={:.3}",
+        "  outer  mode={:?} delta={:.5} ({delta_src}) d={} e={} L_out={} s={} u={} cap_log={}",
         args.radius_mode,
-        budget.distance,
-        budget.abs_distance,
-        budget.radius,
-        budget.list_bound,
+        budget.outer.distance,
+        budget.outer.abs_distance,
+        budget.outer.radius,
+        budget.outer.list_bound,
         params.num_queries(),
         params.num_outer_tags(),
-        budget.outer_rbr_bits,
-        budget.distance_failure_bits
+        params.cap_log(),
     );
     println!(
-        "  main Merkle cap log={}  benchmark warmup={} iters={}",
-        args.main_cap_log, args.warmup, args.iters
+        "  RS-BEEP  stages={} blowup=2^{} interleave=2^{} u_in={} u_step={} q={} final_len={} cap_log={}",
+        budget.inner.stages.len(),
+        inner.log_blowup,
+        inner.log_interleave,
+        inner.prelock_points,
+        inner.step_tags,
+        inner.queries,
+        budget.inner.final_msg_len,
+        inner.cap_log,
     );
-    if args.queries.is_some() {
+    println!(
+        "  security (pure RBR)  setup={:.2}b  rbr={:.2}b  rbr_cons={:.2}b  [switch={:.2}b (tag={:.2}b proj={:.2}b samp={:.2}b) inner={:.2}b]",
+        budget.setup_bits,
+        budget.rbr_bits,
+        budget.rbr_cons_bits,
+        budget.switch_rbr_bits,
+        budget.outer_tag_bits,
+        budget.projection_bits,
+        budget.outer_sampling_bits,
+        budget.inner.rbr_bits,
+    );
+    if args.queries.is_some() || args.outer_tags.is_some() || args.rs_queries.is_some() {
         println!(
-            "  explicit query override (calculated t={})",
-            budget.queries
+            "  overrides active (derived outer s={} u={})",
+            budget.outer.queries, budget.outer.outer_tags
         );
     }
 }
@@ -138,16 +190,21 @@ fn ms(t: Duration) -> f64 {
     t.as_secs_f64() * 1000.0
 }
 
-fn print_size(size: ProofSizeBreakdown) {
+fn print_size(commitment: &CastorCommitment, size: ProofSizeBreakdown) {
+    let tag_bytes = commitment.tags_bytes();
+    let opening_bytes = size.total_bytes();
     for (label, bytes) in [
         ("Row evaluations", size.row_evaluations),
         ("Spectrum commitment", size.spectrum_root),
+        ("Inner pre-locks", size.inner_prelocks),
         ("Opened main columns", size.opened_main_columns),
         ("Main Merkle multiproof", size.main_multiproof),
         ("Cubic sumcheck", size.cubic_sumcheck),
         ("Endpoint claims", size.endpoint_claims),
-        ("FRI-Binius opening", size.fri_opening),
-        ("Total", size.total_bytes()),
+        ("RS-BEEP opening", size.inner_opening),
+        ("Opening proof total", opening_bytes),
+        ("Commit outer tags (B_0)", tag_bytes),
+        ("Single-opening total", opening_bytes + tag_bytes),
     ]
     .into_iter()
     .filter(|&(_, bytes)| bytes > 0)
@@ -159,43 +216,53 @@ fn print_size(size: ProofSizeBreakdown) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report(
     iteration: usize,
     total: [Duration; 3],
+    commit_t: CommitTimings,
     eval: EvalTimings,
     verify: VerifyTimings,
+    commitment: &CastorCommitment,
     size: ProofSizeBreakdown,
     input: [usize; 2],
 ) {
     let [commit, open, check] = total;
     let [values, bytes] = input;
     println!(
-        "sample={iteration} commit_ms={:.3} open_ms={:.3} verify_ms={:.3} input_MElem_s={:.3} input_MB_s={:.3} proof_bytes={}",
+        "sample={iteration} commit_ms={:.3} open_ms={:.3} verify_ms={:.3} input_MElem_s={:.3} input_MB_s={:.3} opening_bytes={} single_total_bytes={}",
         ms(commit),
         ms(open),
         ms(check),
         (values as f64 / 1e6) / commit.as_secs_f64(),
         (bytes as f64 / 1e6) / commit.as_secs_f64(),
-        size.total_bytes()
+        size.total_bytes(),
+        size.total_bytes() + commitment.tags_bytes(),
     );
     println!(
-        "  Eval ms  row_eval={:.3} row_combinations={:.3} spectrum_commit={:.3} selectors={:.3} cubic={:.3} main_open={:.3} FRI={:.3}",
+        "  Commit ms  encode_merkle={:.3} outer_tags={:.3}",
+        ms(commit_t.encode_and_merkle),
+        ms(commit_t.outer_tags),
+    );
+    println!(
+        "  Eval ms  row_eval={:.3} row_comb={:.3} spec_commit={:.3} prelocks={:.3} main_open={:.3} selectors={:.3} cubic={:.3} rs_beep={:.3}",
         ms(eval.row_evaluations),
         ms(eval.row_combinations),
         ms(eval.spectrum_commit),
+        ms(eval.inner_prelocks),
+        ms(eval.main_opening),
         ms(eval.selectors),
         ms(eval.sumcheck),
-        ms(eval.main_opening),
-        ms(eval.fri_opening)
+        ms(eval.inner_opening),
     );
     println!(
-        "  Verify ms  main_auth={:.3} selector_lookup={:.3} FRI={:.3}",
+        "  Verify ms  main_auth={:.3} selector_lookup={:.3} rs_beep={:.3}",
         ms(verify.main_authentication),
         ms(verify.selector_lookup),
-        ms(verify.fri_verification)
+        ms(verify.inner_verification),
     );
     if iteration == 1 {
-        print_size(size);
+        print_size(commitment, size);
     }
 }
 
@@ -206,44 +273,33 @@ fn run<W: EmbedInto<F>>(args: &Args) -> Result<(), Box<dyn Error>> {
     let transcript = || Transcript::new(b"castor/benchmark");
     let input = [witness.len(), witness.len() * W::NUM_BYTES];
 
-    let (params, budget) = geometry(args)?;
-    let fri = FriConfig {
-        log_blowup: args.fri_log_blowup,
-        fold_step: args.fri_fold_step,
-        queries: args.fri_queries,
-        cap_log: args.fri_cap_log,
-    };
-    print_config(args, params, budget);
-    let fri_budget = fri.budget(params.log_cols())?;
-    println!(
-        "  FRI  B={} fold_step={} paths={} cap_log={} backend_bits={:.3}",
-        1 << fri.log_blowup,
-        fri.fold_step,
-        fri.initial_queries(params.log_cols()),
-        fri.cap_log,
-        fri_budget.total_bits
-    );
+    let (params, inner, budget) = build_config(args)?;
+    print_config(args, params, inner, &budget);
+
     let start = Instant::now();
-    let pcs = QuasarQaPcs::setup(params, fri, &mut StdRng::seed_from_u64(args.seed ^ 1))?;
+    let pcs = CastorPcs::setup(params, inner, &mut StdRng::seed_from_u64(args.seed ^ 1))?;
     println!("  setup_ms={:.3}", ms(start.elapsed()));
     let verifier = pcs.verifier();
+
     for i in 0..args.warmup + args.iters {
         let table = witness.clone();
         let start = Instant::now();
-        let (root, data) = pcs.commit::<W>(table)?;
+        let (commitment, data, commit_t) = pcs.commit_with_timings::<W>(table)?;
         let commit = start.elapsed();
         let start = Instant::now();
         let (value, proof, eval) = pcs.eval::<W>(&data, &point, &mut transcript())?;
         let open = start.elapsed();
         let start = Instant::now();
-        let verify = verifier.verify(&root, &point, value, &proof, &mut transcript())?;
+        let verify = verifier.verify(&commitment, &point, value, &proof, &mut transcript())?;
         let check = start.elapsed();
         if i >= args.warmup {
             report(
                 i + 1 - args.warmup,
                 [commit, open, check],
+                commit_t,
                 eval,
                 verify,
+                &commitment,
                 proof.size(),
                 input,
             );

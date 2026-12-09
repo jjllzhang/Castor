@@ -9,7 +9,7 @@
 //! - 4 single-cycle bitwise ops per 8 elements (0.5 ops/elem) in SoA QA CRT butterflies,
 //! - zero bit-plane shuffling (`PEXT/PDEP`) or tower basis conversions across the entire protocol,
 //! - consistent transitive subfield embeddings `F4Poly16 ↪ F4Poly32 ↪ F4Poly64 ↪ F4Poly128`
-//!   accelerated by AVX-512 GFNI (`vgf2p8affineqb`) and consistent Cantor bases for FRI-Binius.
+//!   accelerated by AVX-512 GFNI (`vgf2p8affineqb`) and consistent Cantor bases for additive RS encoding.
 
 use core::fmt;
 use core::iter::{Product, Sum};

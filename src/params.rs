@@ -425,7 +425,6 @@ pub fn beep_tag_round_bits(
 
 /// Balanced RBR security bits `max_theta min(tag_round_bits(theta), -log2(theta + extra_round2))`
 /// over `F_{2^128}` (used for binary BEEP folding rounds with `rows = 2`).
-#[allow(dead_code)]
 pub fn beep_balanced_rbr_bits(
     length: usize,
     distance: usize,

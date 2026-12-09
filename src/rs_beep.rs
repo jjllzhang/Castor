@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Multi-stage interleaved additive RS + BEEP constrained linear inner product IOPP.
 //!
 //! - Joint `8c`-row interleaved rate-1/8 additive RS code at Stage 0 via dual physical Merkle trees

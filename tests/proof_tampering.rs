@@ -1,10 +1,11 @@
 use castor::{
-    BinaryField, CastorError, ChallengeField as F, F4Poly16, FriConfig, MainOpening, MultiOpening,
-    PcsParams, QuasarProof, QuasarQaPcs, Transcript, VerifyTimings,
+    BeepFoldStep, BinaryField, CastorCommitment, CastorError, CastorPcs, CastorProof,
+    ChallengeField as F, F4Poly16, MainOpening, MultiOpening, PcsParams, RsBeepConfig, Transcript,
+    VerifyTimings,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
-// Walk the typed proof in wire order and change one byte in its containing field or digest.
+// Walk typed commitments / proofs in wire order and flip one byte in the containing field or digest.
 struct ByteFlip(Option<usize>);
 
 impl ByteFlip {
@@ -36,19 +37,26 @@ impl ByteFlip {
         self.bytes(opening.siblings.as_flattened_mut());
         self.bytes(opening.cap.as_flattened_mut());
     }
+
+    fn fold_steps(&mut self, steps: &mut [BeepFoldStep]) {
+        for step in steps {
+            self.fields(step.half_tags.as_flattened_mut());
+            self.fields(&mut step.sumcheck);
+        }
+    }
 }
 
-fn assert_rejects_each_serialized_byte<P: Clone>(
-    proof: &P,
-    serialize: impl Fn(&P) -> Vec<u8>,
-    flip: impl Fn(&mut P, &mut ByteFlip),
-    verify: impl Fn(&P) -> Result<VerifyTimings, CastorError>,
+fn assert_rejects_each_serialized_byte<T: Clone>(
+    item: &T,
+    serialize: impl Fn(&T) -> Vec<u8>,
+    flip: impl Fn(&mut T, &mut ByteFlip),
+    verify: impl Fn(&T) -> Result<VerifyTimings, CastorError>,
 ) {
-    verify(proof).unwrap();
-    let mut expected = serialize(proof);
+    verify(item).unwrap();
+    let mut expected = serialize(item);
     assert!(!expected.is_empty());
     for offset in 0..expected.len() {
-        let mut changed = proof.clone();
+        let mut changed = item.clone();
         flip(&mut changed, &mut ByteFlip(Some(offset)));
         expected[offset] ^= 1;
         assert_eq!(serialize(&changed), expected, "wire byte {offset}");
@@ -76,38 +84,57 @@ fn assert_siblings_and_cap<T>(opening: &MultiOpening<T>) {
 }
 
 #[test]
-fn quasar_rejects_a_flip_at_every_serialized_proof_byte() {
-    let params = PcsParams::new(7, 2, 2, 8, 4, 1).unwrap();
-    // The 2/2/1 fold schedule and rate 1/4 leave room for a sibling and cap at every layer.
-    let fri = FriConfig {
+fn castor_rejects_a_flip_at_every_serialized_commitment_and_proof_byte() {
+    let params = PcsParams::new(8, 2, 2, 8, 3, 1).unwrap();
+    // 2-stage RS-BEEP schedule (log_cols = 6 -> 4 -> 2) with siblings and cap at every stage.
+    let inner = RsBeepConfig {
         log_blowup: 2,
-        fold_step: 2,
-        queries: 1,
+        log_interleave: 2,
+        max_final_log_size: 2,
+        prelock_points: 2,
+        step_tags: 2,
+        queries: 2,
         cap_log: 1,
     };
-    let pcs = QuasarQaPcs::setup(params, fri, &mut StdRng::seed_from_u64(39)).unwrap();
+    let pcs = CastorPcs::setup(params, inner, &mut StdRng::seed_from_u64(39)).unwrap();
     let (witness, point) = fixture_inputs(params);
-    let (root, data) = pcs.commit(witness).unwrap();
-    let transcript = || Transcript::new(b"quasar/byte-tampering");
+    let (commitment, data) = pcs.commit(witness).unwrap();
+    let transcript = || Transcript::new(b"castor/byte-tampering");
     let (y, proof, _) = pcs.eval(&data, &point, &mut transcript()).unwrap();
     let verifier = pcs.verifier();
+
+    assert!(!commitment.row_tags.is_empty());
+    assert!(!proof.inner_prelocks.is_empty());
     assert!(!proof.columns.systematic.is_empty());
     assert!(!proof.columns.parity.is_empty());
     assert!(!proof.columns.siblings.is_empty());
     assert!(!proof.columns.cap.is_empty());
-    assert_siblings_and_cap(&proof.fri.witness_packets);
-    assert_siblings_and_cap(&proof.fri.parameter_packets);
-    assert_eq!(proof.fri.layers.len(), 2);
-    for layer in &proof.fri.layers {
-        assert_siblings_and_cap(&layer.packets);
+    assert_siblings_and_cap(&proof.inner.stage0_dyn_opening);
+    assert_siblings_and_cap(&proof.inner.stage0_param_opening);
+    assert_eq!(proof.inner.stages.len(), 1);
+    for stage in &proof.inner.stages {
+        assert!(!stage.prelocks.is_empty());
+        assert!(!stage.folds.is_empty());
+        assert_siblings_and_cap(&stage.opening);
     }
 
     assert_rejects_each_serialized_byte(
+        &commitment,
+        CastorCommitment::to_bytes,
+        |cm, flip| {
+            flip.bytes(&mut cm.root);
+            flip.fields(&mut cm.row_tags);
+        },
+        |cm| verifier.verify(cm, &point, y, &proof, &mut transcript()),
+    );
+
+    assert_rejects_each_serialized_byte(
         &proof,
-        QuasarProof::to_bytes,
+        CastorProof::to_bytes,
         |proof, flip| {
             flip.fields(&mut proof.row_evaluations);
             flip.bytes(&mut proof.spectrum_root);
+            flip.fields(&mut proof.inner_prelocks);
             flip.main_opening(&mut proof.columns);
             for round in &mut proof.sumcheck {
                 flip.fields(std::slice::from_mut(&mut round.at_zero));
@@ -115,18 +142,17 @@ fn quasar_rejects_a_flip_at_every_serialized_proof_byte() {
                 flip.fields(std::slice::from_mut(&mut round.leading));
             }
             flip.fields(&mut proof.endpoints);
-            let fri = &mut proof.fri;
-            flip.fields(fri.sumcheck.as_flattened_mut());
-            for layer in &mut fri.layers {
-                flip.bytes(&mut layer.root);
+            flip.fold_steps(&mut proof.inner.stage0_folds);
+            flip.opening(&mut proof.inner.stage0_dyn_opening);
+            flip.opening(&mut proof.inner.stage0_param_opening);
+            for stage in &mut proof.inner.stages {
+                flip.bytes(&mut stage.root);
+                flip.fields(&mut stage.prelocks);
+                flip.fold_steps(&mut stage.folds);
+                flip.opening(&mut stage.opening);
             }
-            flip.fields(std::slice::from_mut(&mut fri.final_value));
-            flip.opening(&mut fri.witness_packets);
-            flip.opening(&mut fri.parameter_packets);
-            for layer in &mut fri.layers {
-                flip.opening(&mut layer.packets);
-            }
+            flip.fields(&mut proof.inner.final_message);
         },
-        |proof| verifier.verify(&root, &point, y, proof, &mut transcript()),
+        |proof| verifier.verify(&commitment, &point, y, proof, &mut transcript()),
     );
 }

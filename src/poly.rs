@@ -93,6 +93,7 @@ pub(crate) fn eq_index(point: &[F], index: usize) -> F {
         .product()
 }
 
+#[cfg(test)]
 pub(crate) fn eq_points(left: &[F], right: &[F]) -> F {
     assert_eq!(left.len(), right.len());
     left.iter()
@@ -522,7 +523,6 @@ pub(crate) fn evaluate_rows_at_point<S: EmbedInto<F>>(
 
 /// Compute the rank-1 tensor product `⊗_k [lo_k, hi_k]` in increasing index order
 /// (first factor in the low bit).
-#[allow(dead_code)]
 pub(crate) fn tensor_product(factors: &[[F; 2]]) -> Vec<F> {
     let mut table = Vec::with_capacity(1 << factors.len());
     table.push(F::ONE);
@@ -542,7 +542,6 @@ pub(crate) fn tensor_product(factors: &[[F; 2]]) -> Vec<F> {
 /// **single parallel pass** over the witness using 2D split-eq and L2-resident tile embedding.
 ///
 /// Output layout is tag-major: `out[p * height + row] = row_eval(points[p])`.
-#[allow(dead_code)]
 pub(crate) fn evaluate_rows_at_points<S: EmbedInto<F>>(
     matrix: &[S],
     height: usize,
@@ -686,7 +685,6 @@ pub(crate) fn evaluate_rows_at_points<S: EmbedInto<F>>(
 }
 
 /// Evaluate a flat multilinear table `table` (`1 << vars`) at `points` in a single parallel 2D split-eq pass.
-#[allow(dead_code)]
 pub(crate) fn eval_mle_points(table: &[F], points: &[&[F]]) -> Vec<F> {
     let num_pts = points.len();
     if num_pts == 0 {
@@ -732,7 +730,6 @@ pub(crate) fn eval_mle_points(table: &[F], points: &[&[F]]) -> Vec<F> {
 
 /// Compute both the quadratic sumcheck message `[g(0) = <m0, u0>, c2 = <m0 + m1, u0 + u1>]`
 /// and half-table evaluations `[(m0(z_j), m1(z_j))]` in a single parallel pass.
-#[allow(dead_code)]
 pub(crate) fn eval_halves_and_quad_step(
     m0: &[F],
     m1: &[F],
@@ -844,7 +841,7 @@ pub(crate) fn eval_halves_and_quad_step(
         (0..num_tiles)
             .into_par_iter()
             .map(eval_tile)
-            .reduce(|| ([F::ZERO; 2], vec![[F::ZERO; 2]; num_pts]), merge)
+            .par_fold_reduce(|| ([F::ZERO; 2], vec![[F::ZERO; 2]; num_pts]), merge, merge)
     } else {
         (0..num_tiles)
             .map(eval_tile)
@@ -853,7 +850,6 @@ pub(crate) fn eval_halves_and_quad_step(
 }
 
 /// High-bit binary fold: `dst[i] = lo[i] + alpha * (lo[i] + hi[i])`.
-#[allow(dead_code)]
 pub(crate) fn fold_high_bit_into(lo: &[F], hi: &[F], alpha: F, dst: &mut [F]) {
     let n = dst.len();
     assert_eq!(lo.len(), n);
@@ -905,7 +901,6 @@ pub(crate) fn fold_high_bit_into(lo: &[F], hi: &[F], alpha: F, dst: &mut [F]) {
 
 /// Update `dst[i] = scale_prev * dst[i] + ∑_j weights[j] * eq(points[j], i)` in a single
 /// L1-tiled parallel pass using AVX-512 deferred reduction.
-#[allow(dead_code)]
 pub(crate) fn scale_and_add_eq_tables(
     dst: &mut [F],
     scale_prev: F,
