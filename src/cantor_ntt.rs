@@ -105,8 +105,21 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
 
 /// Multilinear evaluation point `p(j) = (domain_point(j), domain_point(j >> 1), ..., domain_point(j >> (log_k - 1)))`
 /// such that `encode(m, log_blowup)[j] == <m, eq(p(j), ·)>` for every `m` of length `1 << log_k`.
+///
+/// Uses the Cantor subspace map `s_1(x) = x^2 + x` (`domain_point(j >> (l + 1)) = s_1(domain_point(j >> l))`),
+/// computing all `log_k` coordinates in `O(log_k)` field operations.
 pub(crate) fn eval_point_for_index(index: usize, log_k: usize) -> Vec<F> {
-    (0..log_k).map(|l| F::domain_point(index >> l)).collect()
+    if log_k == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(log_k);
+    let mut cur = F::domain_point(index);
+    out.push(cur);
+    for _ in 1..log_k {
+        cur = cur.square() + cur;
+        out.push(cur);
+    }
+    out
 }
 
 /// Transpose of `encode`: given sparse codeword evaluations `(j_r, w_r)` over domain size
@@ -501,6 +514,8 @@ mod tests {
                 let mut expected = F::zero_vec(k);
                 for &(idx, w) in &entries {
                     let pt = eval_point_for_index(idx, log_k);
+                    let direct: Vec<F> = (0..log_k).map(|l| F::domain_point(idx >> l)).collect();
+                    assert_eq!(pt, direct);
                     let eq = crate::poly::eq_table(&pt);
                     assert_eq!(cw[idx], crate::poly::dot(&eq, &msg));
                     for (d, &e) in expected.iter_mut().zip(&eq) {

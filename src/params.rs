@@ -237,6 +237,15 @@ impl ProximityBudget {
         let length = geometry.encoded_cols();
         let rows = geometry.rows();
         let target = rbr_bits as f64;
+        // Row projection threshold: fix theta = 2^-(rbr_bits + 1) so theta + 2^-128 <= 2^-rbr_bits.
+        let theta = (-(target + 1.0)).exp2();
+        let inv_f = (-128.0_f64).exp2();
+        let projection_round_bits = -(theta + inv_f).log2();
+        if theta <= inv_f || projection_round_bits < target {
+            return Err(InvalidParameters(
+                "row projection round misses the requested RBR budget",
+            ));
+        }
 
         let (distance, abs_distance, distance_failure_bits) = if let Some(delta) = explicit_distance
         {
@@ -257,38 +266,53 @@ impl ProximityBudget {
             }
             (delta, d0, fail_bits)
         } else {
-            qa_max_certified_distance_witness(k, inv_rate, target)?
+            let max_witness = qa_max_certified_distance_witness(k, inv_rate, target)?;
+            let radius_ok = |d: usize, delta: f64| -> bool {
+                let r = resolve_radius(length, d, delta, mode);
+                let beta_col = (r as f64 + 1.0) * inv_f;
+                theta > beta_col.max(inv_f)
+            };
+            if matches!(mode, JohnsonRadiusMode::Explicit(_))
+                || radius_ok(max_witness.1, max_witness.0)
+            {
+                max_witness
+            } else {
+                // `resolve_radius` is monotonically non-decreasing in `d` for Endpoint and
+                // Interior modes, while every `d <= max_witness.1` already passes the setup bound.
+                let mut lo = 1usize;
+                let mut hi = max_witness.1 - 1;
+                let mut best = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let delta = open_lower_edge(mid - 1, length);
+                    if radius_ok(mid, delta) {
+                        best = Some((delta, mid));
+                        lo = mid + 1;
+                    } else if mid == 1 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let (delta, d0) = best.ok_or(InvalidParameters(
+                    "column cancellation rate exceeds projection threshold theta",
+                ))?;
+                let fail_bits = qa_distance_failure_bits(k, inv_rate, 128, delta)?;
+                (delta, d0, fail_bits)
+            }
         };
 
-        let max_e = johnson_max_radius(length, abs_distance);
-        let radius = match mode {
-            JohnsonRadiusMode::Endpoint => max_e,
-            JohnsonRadiusMode::Interior => {
-                let j_delta = 1.0 - (1.0 - distance).sqrt();
-                let target_gamma = (j_delta - 0.001).max(0.0);
-                ((target_gamma * length as f64).floor() as usize).min(max_e)
-            }
-            JohnsonRadiusMode::Explicit(e) => e,
-        };
+        let radius = resolve_radius(length, abs_distance, distance, mode);
         let list_bound = johnson_list_bound(length, abs_distance, radius)?;
 
         // Without-replacement column sampling error <= 2^-rbr_bits.
         let queries = min_without_replacement_queries(length, radius, target);
         let sampling_round_bits = without_replacement_error_bits(length, radius + 1, queries);
 
-        // Row projection threshold: fix theta = 2^-(rbr_bits + 1) so theta + 2^-128 <= 2^-rbr_bits.
-        let theta = (-(target + 1.0)).exp2();
-        let inv_f = (-128.0_f64).exp2();
         let beta_col = (radius as f64 + 1.0) * inv_f;
         if theta <= beta_col.max(inv_f) {
             return Err(InvalidParameters(
                 "column cancellation rate exceeds projection threshold theta",
-            ));
-        }
-        let projection_round_bits = -(theta + inv_f).log2();
-        if projection_round_bits < target {
-            return Err(InvalidParameters(
-                "row projection round misses the requested RBR budget",
             ));
         }
 
@@ -337,6 +361,25 @@ impl ProximityBudget {
             outer_rbr_bits,
             distance_failure_bits,
         })
+    }
+}
+
+/// Resolve the outer integer Johnson radius for a certified distance `(abs_distance, distance)`.
+fn resolve_radius(
+    length: usize,
+    abs_distance: usize,
+    distance: f64,
+    mode: JohnsonRadiusMode,
+) -> usize {
+    let max_e = johnson_max_radius(length, abs_distance);
+    match mode {
+        JohnsonRadiusMode::Endpoint => max_e,
+        JohnsonRadiusMode::Interior => {
+            let j_delta = 1.0 - (1.0 - distance).sqrt();
+            let target_gamma = (j_delta - 0.001).max(0.0);
+            ((target_gamma * length as f64).floor() as usize).min(max_e)
+        }
+        JohnsonRadiusMode::Explicit(e) => e,
     }
 }
 
@@ -853,6 +896,21 @@ mod tests {
         // The matrix alone is addressable, but the required row tags are not.
         assert!(derive(usize::BITS as usize - 9, 2).is_err());
         assert!(qa_max_certified_distance(usize::MAX, 2, 100.0).is_err());
+    }
+
+    #[test]
+    fn auto_distance_backs_off_when_projection_threshold_is_tight() {
+        // At m=12, r=3 (log_cols=9, c=2) and rbr_bits=119, theta = 2^-120 limits radius to <= 254,
+        // below the pure setup maximum radius, so auto mode must back off to the largest feasible d.
+        let b = ProximityBudget::derive(3, 9, 2, JohnsonRadiusMode::Endpoint, 119, None).unwrap();
+        assert!(b.distance_failure_bits() > 119.0);
+        assert!(b.outer_rbr_bits() >= 119.0);
+        assert!(b.radius() < 255);
+        // The next integer distance would exceed the projection threshold theta.
+        let max_setup = qa_max_certified_distance(1 << 9, 2, 119.0).unwrap();
+        assert!(b.abs_distance() < max_setup);
+        let next_e = johnson_max_radius(1 << 10, b.abs_distance() + 1);
+        assert!((next_e as f64 + 1.0) * (-128.0_f64).exp2() >= b.theta());
     }
 
     #[test]

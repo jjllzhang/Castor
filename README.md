@@ -6,7 +6,7 @@ For a Boolean evaluation table of size $N = m \cdot K$ arranged into $m = 2^r = 
 
 ## Usage
 
-The input is a Boolean evaluation table. The first `r` variables occupy the low index bits so the $m = 2^r$ entries in each column are contiguous. Systematic columns hash and serialize in the witness field, while parity columns, outer multipliers, and challenges use `F4Poly128`. For example, a 32-bit witness uses four bytes for each opened systematic entry and sixteen bytes for each parity entry.
+The input is a Boolean evaluation table with little-endian (LSB-first) variable indexing: variable $k$ occupies bit $k$ of the index (`0` is the least significant bit), so the first `r` variables occupy the low index bits and the $m = 2^r$ entries in each column are contiguous. Systematic columns hash and serialize in the witness field, while parity columns, outer multipliers, and challenges use `F4Poly128`. For example, a 32-bit witness uses four bytes for each opened systematic entry and sixteen bytes for each parity entry.
 
 ```bash
 cargo test --locked --release

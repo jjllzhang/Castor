@@ -143,15 +143,28 @@ fn castor_rejects_a_flip_at_every_serialized_commitment_and_proof_byte() {
             }
             flip.fields(&mut proof.endpoints);
             flip.fold_steps(&mut proof.inner.stage0_folds);
-            flip.opening(&mut proof.inner.stage0_dyn_opening);
-            flip.opening(&mut proof.inner.stage0_param_opening);
-            for stage in &mut proof.inner.stages {
-                flip.bytes(&mut stage.root);
-                flip.fields(&mut stage.prelocks);
-                flip.fold_steps(&mut stage.folds);
-                flip.opening(&mut stage.opening);
+            if let Some(first) = proof.inner.stages.first_mut() {
+                flip.bytes(&mut first.root);
+                flip.fields(&mut first.prelocks);
+                flip.opening(&mut proof.inner.stage0_dyn_opening);
+                flip.opening(&mut proof.inner.stage0_param_opening);
+                flip.fold_steps(&mut first.folds);
+                for idx in 1..proof.inner.stages.len() {
+                    let (prev_slice, next_slice) = proof.inner.stages.split_at_mut(idx);
+                    let prev = &mut prev_slice[idx - 1];
+                    let next = &mut next_slice[0];
+                    flip.bytes(&mut next.root);
+                    flip.fields(&mut next.prelocks);
+                    flip.opening(&mut prev.opening);
+                    flip.fold_steps(&mut next.folds);
+                }
+                flip.fields(&mut proof.inner.final_message);
+                flip.opening(&mut proof.inner.stages.last_mut().unwrap().opening);
+            } else {
+                flip.fields(&mut proof.inner.final_message);
+                flip.opening(&mut proof.inner.stage0_dyn_opening);
+                flip.opening(&mut proof.inner.stage0_param_opening);
             }
-            flip.fields(&mut proof.inner.final_message);
         },
         |proof| verifier.verify(&commitment, &point, y, proof, &mut transcript()),
     );

@@ -33,7 +33,7 @@ pub struct RsBeepConfig {
     pub log_blowup: usize,
     /// Log interleaved rows per vector per stage (default `3`, i.e., `8` rows).
     pub log_interleave: usize,
-    /// Maximum log length of the plaintext terminal message (default `7`, i.e., `<= 128` elements).
+    /// Maximum log length of the plaintext terminal message (`>= 1`, default `7`, i.e., `2..=128` elements).
     pub max_final_log_size: usize,
     /// Number of pre-lock points per stage `u_in` (default `2`; zero requires `L = 1` at every stage).
     pub prelock_points: usize,
@@ -120,6 +120,7 @@ impl RsBeepConfig {
             || !matches!(log_inv_rate, 1 | 2)
             || !(1..=8).contains(&self.log_blowup)
             || !(1..=8).contains(&self.log_interleave)
+            || self.max_final_log_size == 0
             || self.queries == 0
             || self.cap_log > 8
             || log_cols
@@ -385,15 +386,6 @@ impl RsBeepStageProof {
             + self.opening.values_bytes()
             + self.opening.authentication_bytes()
     }
-
-    pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.root);
-        write_fields(&self.prelocks, out);
-        for step in &self.folds {
-            step.write_bytes(out);
-        }
-        self.opening.write_bytes(out);
-    }
 }
 
 /// Complete proof for the RS-BEEP inner IOPP.
@@ -424,16 +416,40 @@ impl RsBeepProof {
             + 16 * self.final_message.len()
     }
 
+    /// Serialize in strict interactive transcript order so a single-pass decoder can derive
+    /// every stage's query indices (and sibling counts) before reading its opening:
+    /// - `stage0_folds`
+    /// - for each transition `t -> t+1`: `next.root`, `next.prelocks`, `prev` opening(s), `next.folds`
+    /// - terminal: `final_message`, followed by the final stage's opening(s).
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
         for step in &self.stage0_folds {
             step.write_bytes(out);
         }
-        self.stage0_dyn_opening.write_bytes(out);
-        self.stage0_param_opening.write_bytes(out);
-        for stage in &self.stages {
-            stage.write_bytes(out);
+        if let Some(first) = self.stages.first() {
+            out.extend_from_slice(&first.root);
+            write_fields(&first.prelocks, out);
+            self.stage0_dyn_opening.write_bytes(out);
+            self.stage0_param_opening.write_bytes(out);
+            for step in &first.folds {
+                step.write_bytes(out);
+            }
+            for pair in self.stages.windows(2) {
+                let prev = &pair[0];
+                let next = &pair[1];
+                out.extend_from_slice(&next.root);
+                write_fields(&next.prelocks, out);
+                prev.opening.write_bytes(out);
+                for step in &next.folds {
+                    step.write_bytes(out);
+                }
+            }
+            write_fields(&self.final_message, out);
+            self.stages.last().unwrap().opening.write_bytes(out);
+        } else {
+            write_fields(&self.final_message, out);
+            self.stage0_dyn_opening.write_bytes(out);
+            self.stage0_param_opening.write_bytes(out);
         }
-        write_fields(&self.final_message, out);
     }
 }
 
@@ -1207,6 +1223,10 @@ mod tests {
     fn rejects_unrepresentable_table_and_point_counts() {
         let cfg = RsBeepConfig::default();
         for bad in [
+            RsBeepConfig {
+                max_final_log_size: 0,
+                ..cfg
+            },
             RsBeepConfig {
                 prelock_points: usize::MAX,
                 ..cfg

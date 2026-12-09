@@ -116,6 +116,30 @@ fn build_config(
         inner.queries = inner.derive_queries(log_cols, log_inv_rate, args.rbr_bits)?;
     }
     let budget = CastorSecurityBudget::compute(params, outer, inner)?;
+    let has_override =
+        args.queries.is_some() || args.outer_tags.is_some() || args.rs_queries.is_some();
+    let target = args.rbr_bits as f64;
+    if !has_override && (budget.setup_bits < target || budget.rbr_bits < target) {
+        return Err(format!(
+            "automatic configuration misses --rbr-bits {} (setup={:.2}b, rbr={:.2}b; switch={:.2}b \
+             [tag={:.2}b proj={:.2}b prelock={:.2}b samp={:.2}b tau={:.2}b cubic={:.2}b beta={:.2}b gamma={:.2}b], \
+             inner={:.2}b); pass explicit query/tag overrides to benchmark below target",
+            args.rbr_bits,
+            budget.setup_bits,
+            budget.rbr_bits,
+            budget.switch_rbr_bits,
+            budget.outer_tag_bits,
+            budget.projection_bits,
+            budget.inner_prelock_bits,
+            budget.outer_sampling_bits,
+            budget.tau_batch_bits,
+            budget.cubic_round_bits,
+            budget.beta_batch_bits,
+            budget.gamma_agg_bits,
+            budget.inner.rbr_bits,
+        )
+        .into());
+    }
     Ok((params, inner, budget))
 }
 

@@ -164,6 +164,11 @@ impl CastorSecurityBudget {
 }
 
 /// Prover key for Castor PCS.
+///
+/// Boolean evaluation tables use little-endian (LSB-first) variable indexing: entry `witness[i]`
+/// corresponds to boolean assignment `b_k = (i >> k) & 1` for variable `k in 0..ell`. The first
+/// `log_rows` variables (`point[0..log_rows]`) index rows contiguously within each column, and
+/// the remaining `log_cols` variables (`point[log_rows..ell]`) index columns.
 pub struct CastorPcs {
     code: Code,
     backend: RsBeepBackend,
@@ -763,6 +768,78 @@ mod tests {
         };
         let params_unique = PcsParams::new(4, 2, 1, 4, 2, 0).unwrap();
         roundtrip::<F4Poly32>(params_unique, unique_no_prelock, 506);
+    }
+
+    #[test]
+    fn evaluation_matches_direct_lsb_first_mle_on_asymmetric_tables() {
+        let direct_mle = |table: &[F], pt: &[F]| -> F {
+            table
+                .iter()
+                .enumerate()
+                .map(|(idx, &val)| {
+                    let weight: F = pt
+                        .iter()
+                        .enumerate()
+                        .map(|(bit, &z)| if (idx >> bit) & 1 == 0 { F::ONE + z } else { z })
+                        .product();
+                    val * weight
+                })
+                .sum()
+        };
+
+        // Single-row asymmetric table `[0, 1, 0, 0]` (`ell = 2, log_rows = 0, log_cols = 2`).
+        let single_row = [F::ZERO, F::ONE, F::ZERO, F::ZERO];
+        let params_1row = PcsParams::new(2, 0, 1, 4, 2, 0).unwrap();
+        let inner_1row = RsBeepConfig {
+            log_blowup: 1,
+            log_interleave: 1,
+            max_final_log_size: 1,
+            prelock_points: 1,
+            step_tags: 2,
+            queries: 3,
+            cap_log: 0,
+        };
+        let pcs_1row =
+            CastorPcs::setup(params_1row, inner_1row, &mut StdRng::seed_from_u64(701)).unwrap();
+        let (cm1, data1) = pcs_1row.commit(single_row.to_vec()).unwrap();
+        for pt in [
+            [F::ZERO, F::ONE],
+            [F::ONE, F::ZERO],
+            [F::from_repr(19), F::from_repr(42)],
+        ] {
+            let mut tr = Transcript::new(b"asymmetric-1row");
+            let (y, proof, _) = pcs_1row.eval(&data1, &pt, &mut tr).unwrap();
+            assert_eq!(y, direct_mle(&single_row, &pt));
+            pcs_1row
+                .verify(&cm1, &pt, y, &proof, &mut Transcript::new(b"asymmetric-1row"))
+                .unwrap();
+        }
+        // Explicitly verify LSB-first convention at `(0, 1)`: index 1 has bit0=1, bit1=0.
+        assert_eq!(direct_mle(&single_row, &[F::ZERO, F::ONE]), F::ZERO);
+        assert_eq!(direct_mle(&single_row, &[F::ONE, F::ZERO]), F::ONE);
+
+        // Multi-row asymmetric table (`ell = 5, log_rows = 2, log_cols = 3`).
+        let mut rng = StdRng::seed_from_u64(702);
+        let multi: Vec<F> = (0..32).map(|i| F::from_repr(i as u128 * 17 + 3)).collect();
+        let pt: Vec<F> = (0..5).map(|_| F::random(&mut rng)).collect();
+        let params = PcsParams::new(5, 2, 1, 8, 2, 0).unwrap();
+        let inner = RsBeepConfig {
+            log_blowup: 2,
+            log_interleave: 1,
+            max_final_log_size: 2,
+            prelock_points: 1,
+            step_tags: 2,
+            queries: 4,
+            cap_log: 0,
+        };
+        let pcs = CastorPcs::setup(params, inner, &mut StdRng::seed_from_u64(703)).unwrap();
+        let (cm, data) = pcs.commit(multi.clone()).unwrap();
+        let (y, proof, _) = pcs
+            .eval(&data, &pt, &mut Transcript::new(b"asymmetric-multi"))
+            .unwrap();
+        assert_eq!(y, direct_mle(&multi, &pt));
+        pcs.verify(&cm, &pt, y, &proof, &mut Transcript::new(b"asymmetric-multi"))
+            .unwrap();
     }
 
     #[test]
