@@ -12,6 +12,7 @@ mod params;
 mod poly;
 mod qa_encode;
 mod quasar;
+mod rs_beep;
 mod sumcheck;
 mod tensor_kernel;
 mod transcript;
@@ -29,6 +30,9 @@ pub use params::{
     with_replacement_error_bits, without_replacement_error_bits,
 };
 pub use quasar::{QuasarProof, QuasarQaPcs, QuasarVerifier};
+pub use rs_beep::{
+    BeepFoldStep, RsBeepBudget, RsBeepConfig, RsBeepProof, RsBeepStageBudget, RsBeepStageProof,
+};
 pub use sumcheck::CubicMessage;
 pub use tensor_kernel::{forward_kernel, inverse_kernel};
 pub use transcript::Transcript;

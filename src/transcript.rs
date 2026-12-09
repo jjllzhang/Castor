@@ -38,6 +38,16 @@ impl Transcript {
         update_fields(&mut self.state, &columns.parity);
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn absorb_opening_values<T: BinaryField>(
+        &mut self,
+        label: &[u8],
+        opening: &crate::MultiOpening<T>,
+    ) {
+        self.frame(label, opening.values_bytes());
+        update_fields(&mut self.state, &opening.values);
+    }
+
     fn frame(&mut self, label: &[u8], len: usize) {
         self.state.update(&(label.len() as u64).to_le_bytes());
         self.state.update(label);
