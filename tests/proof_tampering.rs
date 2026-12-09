@@ -77,7 +77,7 @@ fn assert_siblings_and_cap<T>(opening: &MultiOpening<T>) {
 
 #[test]
 fn quasar_rejects_a_flip_at_every_serialized_proof_byte() {
-    let params = PcsParams::new(7, 2, 2, 8, 1).unwrap();
+    let params = PcsParams::new(7, 2, 2, 8, 4, 1).unwrap();
     // The 2/2/1 fold schedule and rate 1/4 leave room for a sibling and cap at every layer.
     let fri = FriConfig {
         log_blowup: 2,

@@ -23,7 +23,10 @@ pub use fri_binius::{FriBudget, FriConfig, FriProof, FriRound};
 pub use merkle::{Digest, MainOpening, MultiOpening};
 pub use metrics::{EvalTimings, ProofSizeBreakdown, VerifyTimings};
 pub use params::{
-    CastorError, PcsParams, ProximityBoundMode, ProximityBudget, qa_distance_failure_bits,
+    CastorError, JohnsonRadiusMode, PcsParams, ProximityBudget, beep_balanced_rbr_bits,
+    beep_tag_round_bits, johnson_list_bound, johnson_max_radius, min_with_replacement_queries,
+    min_without_replacement_queries, qa_distance_failure_bits, qa_max_certified_distance,
+    with_replacement_error_bits, without_replacement_error_bits,
 };
 pub use quasar::{QuasarProof, QuasarQaPcs, QuasarVerifier};
 pub use sumcheck::CubicMessage;

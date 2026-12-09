@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn mixed_witness_widths_verify_and_match_promoted() {
-        let params = PcsParams::new(10, 3, 1, 34, 2).unwrap();
+        let params = PcsParams::new(10, 3, 1, 34, 4, 2).unwrap();
         let mut rng = StdRng::seed_from_u64(239);
         let pcs = QuasarQaPcs::setup(
             params,
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn tiled_natural_order_quasar_geometry_complete_and_verified() {
         // Exercises the flat L2-tiled natural-order commit path (`rows = 32, cols = 16384`, `m = 19`).
-        let params = PcsParams::new(19, 5, 2, 48, 2).unwrap();
+        let params = PcsParams::new(19, 5, 2, 48, 4, 2).unwrap();
         let mut rng = StdRng::seed_from_u64(777);
         let pcs = QuasarQaPcs::setup(
             params,

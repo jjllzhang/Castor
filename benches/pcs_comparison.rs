@@ -2,7 +2,7 @@ use std::{hint::black_box, time::Duration};
 
 use castor::{
     BinaryField, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64, FriConfig,
-    PcsParams, ProximityBoundMode, ProximityBudget, QuasarQaPcs, Transcript,
+    JohnsonRadiusMode, PcsParams, ProximityBudget, QuasarQaPcs, Transcript,
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use rand::{SeedableRng, rngs::StdRng};
@@ -17,16 +17,9 @@ fn fixture<W: BinaryField>(m: usize) -> (Vec<W>, Vec<F>) {
 }
 
 fn params(m: usize, r: usize, c: usize) -> PcsParams {
-    let budget = ProximityBudget::derive(
-        m - r,
-        c,
-        128,
-        ProximityBoundMode::UniqueDecodingCA,
-        103,
-        None,
-    )
-    .unwrap();
-    PcsParams::new(m, r, c.ilog2() as usize, budget.queries, 0).unwrap()
+    let budget =
+        ProximityBudget::derive(r, m - r, c, JohnsonRadiusMode::Endpoint, 100, None).unwrap();
+    PcsParams::new(m, r, c.ilog2() as usize, budget.queries, budget.outer_tags, 0).unwrap()
 }
 
 fn transcript() -> Transcript {

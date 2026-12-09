@@ -38,7 +38,7 @@ fn assert_deterministic_and_consistent<W: EmbedInto<F>>(params: PcsParams, fri: 
 
 #[test]
 fn mixed_and_full_width_witnesses_are_consistent_and_deterministic() {
-    let params = PcsParams::new(7, 2, 2, 20, 1).unwrap();
+    let params = PcsParams::new(7, 2, 2, 20, 4, 1).unwrap();
     let fri = FriConfig {
         log_blowup: 2,
         fold_step: 2,

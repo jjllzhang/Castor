@@ -110,6 +110,124 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
     out
 }
 
+/// Multilinear evaluation point `p(j) = (domain_point(j), domain_point(j >> 1), ..., domain_point(j >> (log_k - 1)))`
+/// such that `encode(m, log_blowup)[j] == <m, eq(p(j), ·)>` for every `m` of length `1 << log_k`.
+#[allow(dead_code)]
+pub(crate) fn eval_point_for_index(index: usize, log_k: usize) -> Vec<F> {
+    (0..log_k).map(|l| F::domain_point(index >> l)).collect()
+}
+
+/// Transpose of `encode`: given sparse codeword evaluations `(j_r, w_r)` over domain size
+/// `n = 1 << (log_k + log_blowup)`, returns `G^T y = ∑ w_r * eq(p(j_r), ·)` of length `1 << log_k`.
+///
+/// Exploits the symmetry of every Cantor butterfly `[[1+tw, tw], [tw, 1+tw]]`: running the
+/// identical butterflies in reverse stage order `s = 0..log_k` and summing the `1 << log_blowup`
+/// cosets gives the exact transpose.
+#[allow(dead_code)]
+pub(crate) fn transpose_encode_sparse(
+    entries: &[(usize, F)],
+    log_k: usize,
+    log_blowup: usize,
+) -> Vec<F> {
+    let k_len = 1usize << log_k;
+    let total_log = log_k + log_blowup;
+    let n = 1usize << total_log;
+    let mut buf = F::zero_vec(n);
+    for &(idx, w) in entries {
+        debug_assert!(idx < n);
+        buf[idx] += w;
+    }
+
+    if log_k > 0 {
+        const TILE_LOG: usize = 13;
+        let split = log_k.min(TILE_LOG);
+        let tile_len = 1usize << split;
+        let steps = odometer_steps::<F>(1, total_log.saturating_sub(1));
+
+        // Bottom stages `s = 0..split` inside L2-resident tiles.
+        let run_tile = |(tile_id, tile): (usize, &mut [F])| {
+            for s in 0..split {
+                let half = 1usize << s;
+                let step = half << 1;
+                let num_blocks = tile_len >> (s + 1);
+                let q_base = tile_id << (split - 1 - s);
+                let mut tw = F::domain_point(q_base << 1);
+                for local_q in 0..num_blocks {
+                    if tw != F::ZERO {
+                        let blk = local_q * step;
+                        let (lo, hi) = tile[blk..blk + step].split_at_mut(half);
+                        ntt_butterfly_slice(lo, hi, tw);
+                    }
+                    let q = q_base + local_q;
+                    let tz = q.trailing_ones() as usize;
+                    if tz < steps.len() {
+                        tw += steps[tz];
+                    }
+                }
+            }
+        };
+        if n >= tile_len * 2 {
+            buf.par_chunks_exact_mut(tile_len)
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            buf.chunks_exact_mut(tile_len)
+                .enumerate()
+                .for_each(run_tile);
+        }
+
+        // Top stages `s = split..log_k`.
+        for s in split..log_k {
+            let half = 1usize << s;
+            let step = half << 1;
+            buf.par_chunks_exact_mut(step)
+                .enumerate()
+                .for_each(|(q, block)| {
+                    let tw = F::domain_point(q << 1);
+                    let (lo, hi) = block.split_at_mut(half);
+                    if half >= 4096 {
+                        lo.par_chunks_mut(2048)
+                            .zip(hi.par_chunks_mut(2048))
+                            .for_each(|(l, h)| ntt_butterfly_slice(l, h, tw));
+                    } else {
+                        ntt_butterfly_slice(lo, hi, tw);
+                    }
+                });
+        }
+    }
+
+    // Sum all `1 << log_blowup` cosets of length `k_len`.
+    let num_cosets = 1usize << log_blowup;
+    if num_cosets == 1 {
+        return buf;
+    }
+    let mut out = F::zero_vec(k_len);
+    let chunk = 4096.min(k_len);
+    if k_len >= 8192 {
+        out.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(cid, dst)| {
+                let base = cid * chunk;
+                dst.copy_from_slice(&buf[base..base + dst.len()]);
+                for coset in 1..num_cosets {
+                    let src = &buf[coset * k_len + base..coset * k_len + base + dst.len()];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += s;
+                    }
+                }
+            });
+    } else {
+        out.copy_from_slice(&buf[..k_len]);
+        for coset in 1..num_cosets {
+            let src = &buf[coset * k_len..(coset + 1) * k_len];
+            for (d, &s) in out.iter_mut().zip(src) {
+                *d += s;
+            }
+        }
+    }
+    out
+}
+
 /// Run all `stages` (`0..stages` top-down: `s = stages - 1` down to `0`) inside a single
 /// L2-resident tile `tile` starting at block index `tile_id`.
 fn ntt_tile_inplace<T: BinaryField>(tile: &mut [T], stages: usize, tile_id: usize, steps: &[T]) {
@@ -974,6 +1092,42 @@ mod tests {
                 combine_and_fold_rounds(&w_code, &packed128, &powers, &point[..arity]),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn transpose_encode_matches_eq_eval_points_and_adjoint() {
+        let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
+        for &(log_k, log_blowup) in &[(0usize, 3), (5, 3), (10, 3), (14, 3)] {
+            let k = 1usize << log_k;
+            let n = k << log_blowup;
+            let msg: Vec<F> = (0..k).map(|_| F::random(&mut rng)).collect();
+            let cw = encode(&msg, log_blowup);
+            let entries: Vec<(usize, F)> = (0..13)
+                .map(|i| ((i * 7919 + 17) % n, F::random(&mut rng)))
+                .collect();
+
+            let gt_y = transpose_encode_sparse(&entries, log_k, log_blowup);
+            assert_eq!(gt_y.len(), k);
+
+            // Adjoint check: <encode(msg), y> == <msg, G^T y>
+            let lhs: F = entries.iter().map(|&(idx, w)| cw[idx] * w).sum();
+            let rhs = crate::poly::dot(&msg, &gt_y);
+            assert_eq!(lhs, rhs, "adjoint mismatch log_k={log_k}");
+
+            // Direct MLE point check on small sizes
+            if log_k <= 10 {
+                let mut expected = F::zero_vec(k);
+                for &(idx, w) in &entries {
+                    let pt = eval_point_for_index(idx, log_k);
+                    let eq = crate::poly::eq_table(&pt);
+                    assert_eq!(cw[idx], crate::poly::dot(&eq, &msg));
+                    for (d, &e) in expected.iter_mut().zip(&eq) {
+                        *d += w * e;
+                    }
+                }
+                assert_eq!(gt_y, expected);
+            }
         }
     }
 }

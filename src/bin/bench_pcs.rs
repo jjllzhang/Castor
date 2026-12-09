@@ -5,25 +5,23 @@ use std::time::{Duration, Instant};
 
 use castor::{
     BinaryField, ChallengeField as F, EmbedInto, EvalTimings, F4Poly16, F4Poly32, F4Poly64,
-    FriConfig, PcsParams, ProofSizeBreakdown, ProximityBoundMode, ProximityBudget, QuasarQaPcs,
+    FriConfig, JohnsonRadiusMode, PcsParams, ProofSizeBreakdown, ProximityBudget, QuasarQaPcs,
     Transcript, VerifyTimings,
 };
 use clap::{Parser, ValueEnum};
 use rand::{SeedableRng, rngs::StdRng};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum Bound {
-    Ca,
-    Mca,
-    Third,
+enum RadiusMode {
+    Endpoint,
+    Interior,
 }
 
-impl From<Bound> for ProximityBoundMode {
-    fn from(bound: Bound) -> Self {
-        match bound {
-            Bound::Ca => Self::UniqueDecodingCA,
-            Bound::Mca => Self::Johnson15MCA,
-            Bound::Third => Self::ClassicalThird,
+impl From<RadiusMode> for JohnsonRadiusMode {
+    fn from(mode: RadiusMode) -> Self {
+        match mode {
+            RadiusMode::Endpoint => Self::Endpoint,
+            RadiusMode::Interior => Self::Interior,
         }
     }
 }
@@ -39,12 +37,16 @@ struct Args {
     c: usize,
     #[arg(long, default_value_t = 32)]
     witness_bits: usize,
-    #[arg(long, value_enum, default_value = "ca")]
-    bound_mode: Bound,
-    #[arg(long, default_value_t = 103)]
-    statistical_bits: usize,
+    #[arg(long)]
+    delta: Option<f64>,
+    #[arg(long, value_enum, default_value = "endpoint")]
+    radius_mode: RadiusMode,
+    #[arg(long, default_value_t = 100)]
+    rbr_bits: usize,
     #[arg(long)]
     queries: Option<usize>,
+    #[arg(long)]
+    outer_tags: Option<usize>,
     #[arg(long, default_value_t = 0)]
     main_cap_log: usize,
     #[arg(long, default_value_t = 1)]
@@ -70,22 +72,23 @@ fn samples<W: BinaryField>(rng: &mut StdRng, count: usize) -> Vec<W> {
 }
 
 fn geometry(args: &Args) -> Result<(PcsParams, ProximityBudget), Box<dyn Error>> {
-    if args.r >= args.m {
-        return Err("row variables must be fewer than total variables".into());
+    if args.r + 2 > args.m {
+        return Err("at least two column variables are required".into());
     }
     let budget = ProximityBudget::derive(
+        args.r,
         args.m - args.r,
         args.c,
-        128,
-        args.bound_mode.into(),
-        args.statistical_bits,
-        None,
+        args.radius_mode.into(),
+        args.rbr_bits,
+        args.delta,
     )?;
     let params = PcsParams::new(
         args.m,
         args.r,
         args.c.ilog2() as usize,
         args.queries.unwrap_or(budget.queries),
+        args.outer_tags.unwrap_or(budget.outer_tags),
         args.main_cap_log,
     )?;
     Ok((params, budget))
@@ -108,12 +111,15 @@ fn print_config(args: &Args, params: PcsParams, budget: ProximityBudget) {
         args.witness_bits
     );
     println!(
-        "  bounds  mode={:?} delta={:.2} e={} t={} projection_bits={:.3} distance_failure_bits={:.3}",
-        args.bound_mode,
+        "  bounds  mode={:?} delta={:.5} d={} e={} L={} s={} u={} outer_rbr_bits={:.3} setup_bits={:.3}",
+        args.radius_mode,
         budget.distance,
+        budget.abs_distance,
         budget.radius,
+        budget.list_bound,
         params.num_queries(),
-        budget.projection_bits,
+        params.num_outer_tags(),
+        budget.outer_rbr_bits,
         budget.distance_failure_bits
     );
     println!(
