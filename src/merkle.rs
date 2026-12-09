@@ -208,12 +208,21 @@ impl MerkleTree {
         let lkey = leaf_key::<F>(width);
         let nkey = node_key();
 
-        subtrees
-            .par_chunks_exact_mut(block_len)
-            .zip(values.par_chunks_exact(subtree_size * width))
-            .for_each(|(block, chunk)| {
-                hash_and_build_subtree(&lkey, &nkey, chunk, width, block);
-            });
+        if (num_leaves >> subtree_log) >= 4 {
+            subtrees
+                .par_chunks_exact_mut(block_len)
+                .zip(values.par_chunks_exact(subtree_size * width))
+                .for_each(|(block, chunk)| {
+                    hash_and_build_subtree(&lkey, &nkey, chunk, width, block);
+                });
+        } else {
+            subtrees
+                .chunks_exact_mut(block_len)
+                .zip(values.chunks_exact(subtree_size * width))
+                .for_each(|(block, chunk)| {
+                    hash_and_build_subtree(&lkey, &nkey, chunk, width, block);
+                });
+        }
 
         // SAFETY: Every subtree block in `subtrees` was fully initialized above.
         unsafe { Self::finish_from_subtrees(subtrees, num_leaves, subtree_log) }

@@ -22,7 +22,7 @@ use core::any::TypeId;
 use p3_maybe_rayon::prelude::*;
 
 use crate::ChallengeField as F;
-use crate::alloc_util::{assume_init_vec, huge_uninit_vec, write_slice};
+use crate::alloc_util::{assume_init_vec, fill_uninit_slice, huge_uninit_vec, write_slice};
 use crate::field::BinaryField;
 #[cfg(all(
     target_arch = "x86_64",
@@ -57,13 +57,20 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
     let mut out_uninit = huge_uninit_vec::<T>(n);
     let copy_chunk = k_len.min(8192);
     let mask = k_len - 1;
-    out_uninit
-        .par_chunks_exact_mut(copy_chunk)
-        .enumerate()
-        .for_each(|(chunk_idx, dst)| {
+    if n < 65536 {
+        for (chunk_idx, dst) in out_uninit.chunks_exact_mut(copy_chunk).enumerate() {
             let src_off = (chunk_idx * copy_chunk) & mask;
             write_slice(dst, &coeffs[src_off..src_off + copy_chunk]);
-        });
+        }
+    } else {
+        out_uninit
+            .par_chunks_exact_mut(copy_chunk)
+            .enumerate()
+            .for_each(|(chunk_idx, dst)| {
+                let src_off = (chunk_idx * copy_chunk) & mask;
+                write_slice(dst, &coeffs[src_off..src_off + copy_chunk]);
+            });
+    }
     // SAFETY: Every chunk of `out_uninit` was initialized by `write_slice` above.
     let mut out = unsafe { assume_init_vec(out_uninit) };
 
@@ -73,18 +80,38 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
 
     const TILE_LOG: usize = 13; // 8192 elems = 128 KiB (`F4Poly128`)
     let split = log_k.min(TILE_LOG);
+    let steps = odometer_steps::<T>(1, total_log.saturating_sub(1));
 
+    if n < 65536 {
+        for s in (split..log_k).rev() {
+            let half = 1usize << s;
+            let step = half << 1;
+            for (q, block) in out.chunks_exact_mut(step).enumerate() {
+                let tw = T::domain_point(q << 1);
+                let (lo, hi) = block.split_at_mut(half);
+                ntt_butterfly_slice(lo, hi, tw);
+            }
+        }
+        let tile_len = 1usize << split;
+        for (tile_id, tile) in out.chunks_exact_mut(tile_len).enumerate() {
+            ntt_tile_inplace(tile, split, tile_id, &steps);
+        }
+        return out;
+    }
+
+    let num_threads = current_num_threads().max(1);
     for s in (split..log_k).rev() {
         let half = 1usize << s;
         let step = half << 1;
+        let split_inner = half >= 4096 && (n / step) < num_threads;
         out.par_chunks_exact_mut(step)
             .enumerate()
             .for_each(|(q, block)| {
                 let tw = T::domain_point(q << 1);
                 let (lo, hi) = block.split_at_mut(half);
-                if half >= 4096 {
-                    lo.par_chunks_mut(2048)
-                        .zip(hi.par_chunks_mut(2048))
+                if split_inner {
+                    lo.par_chunks_mut(4096)
+                        .zip(hi.par_chunks_mut(4096))
                         .for_each(|(l, h)| ntt_butterfly_slice(l, h, tw));
                 } else {
                     ntt_butterfly_slice(lo, hi, tw);
@@ -93,7 +120,6 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
     }
 
     let tile_len = 1usize << split;
-    let steps = odometer_steps::<T>(1, total_log.saturating_sub(1));
     out.par_chunks_exact_mut(tile_len)
         .enumerate()
         .for_each(|(tile_id, tile)| {
@@ -124,15 +150,39 @@ pub(crate) fn eval_point_for_index(index: usize, log_k: usize) -> Vec<F> {
 
 /// Transpose of `encode`: given sparse codeword evaluations `(j_r, w_r)` over domain size
 /// `n = 1 << (log_k + log_blowup)`, returns `G^T y = ∑ w_r * eq(p(j_r), ·)` of length `1 << log_k`.
+#[cfg(test)]
 pub(crate) fn transpose_encode_sparse(
     entries: &[(usize, F)],
     log_k: usize,
     log_blowup: usize,
 ) -> Vec<F> {
-    let k_len = 1usize << log_k;
+    let mut out = F::zero_vec(1usize << log_k);
+    transpose_encode_sparse_add_into(entries, &mut out, log_blowup);
+    out
+}
+
+/// Add `G^T y = ∑ w_r * eq(p(j_r), ·)` directly into `dst` (length `1 << log_k`) without
+/// allocating an intermediate output buffer.
+pub(crate) fn transpose_encode_sparse_add_into(
+    entries: &[(usize, F)],
+    dst: &mut [F],
+    log_blowup: usize,
+) {
+    let k_len = dst.len();
+    assert!(k_len.is_power_of_two());
+    let log_k = k_len.ilog2() as usize;
     let total_log = log_k + log_blowup;
     let n = 1usize << total_log;
-    let mut buf = F::zero_vec(n);
+    let mut buf = if n >= 131072 {
+        let mut buf_uninit = huge_uninit_vec::<F>(n);
+        buf_uninit.par_chunks_mut(16384).for_each(|chunk| {
+            fill_uninit_slice(chunk, F::ZERO);
+        });
+        // SAFETY: Every chunk of `buf_uninit` was zero-initialized above.
+        unsafe { assume_init_vec(buf_uninit) }
+    } else {
+        F::zero_vec(n)
+    };
     for &(idx, w) in entries {
         debug_assert!(idx < n);
         buf[idx] += w;
@@ -142,9 +192,19 @@ pub(crate) fn transpose_encode_sparse(
         const TILE_LOG: usize = 13;
         let split = log_k.min(TILE_LOG);
         let tile_len = 1usize << split;
+        let num_tiles = n >> split;
+        let mut tile_active = vec![false; num_tiles];
+        for &(idx, w) in entries {
+            if w != F::ZERO {
+                tile_active[idx >> split] = true;
+            }
+        }
         let steps = odometer_steps::<F>(1, total_log.saturating_sub(1));
 
         let run_tile = |(tile_id, tile): (usize, &mut [F])| {
+            if !tile_active[tile_id] {
+                return;
+            }
             for s in 0..split {
                 let half = 1usize << s;
                 let step = half << 1;
@@ -165,7 +225,7 @@ pub(crate) fn transpose_encode_sparse(
                 }
             }
         };
-        if n >= tile_len * 2 {
+        if n >= 65536 && n >= tile_len * 2 {
             buf.par_chunks_exact_mut(tile_len)
                 .enumerate()
                 .for_each(run_tile);
@@ -175,54 +235,71 @@ pub(crate) fn transpose_encode_sparse(
                 .for_each(run_tile);
         }
 
+        let num_threads = current_num_threads().max(1);
         for s in split..log_k {
             let half = 1usize << s;
             let step = half << 1;
-            buf.par_chunks_exact_mut(step)
-                .enumerate()
-                .for_each(|(q, block)| {
+            let num_blocks = n >> (s + 1);
+            let mut block_active = vec![false; num_blocks];
+            for &(idx, w) in entries {
+                if w != F::ZERO {
+                    block_active[idx >> (s + 1)] = true;
+                }
+            }
+            if n < 65536 {
+                for (q, block) in buf.chunks_exact_mut(step).enumerate() {
+                    if !block_active[q] {
+                        continue;
+                    }
                     let tw = F::domain_point(q << 1);
                     let (lo, hi) = block.split_at_mut(half);
-                    if half >= 4096 {
-                        lo.par_chunks_mut(2048)
-                            .zip(hi.par_chunks_mut(2048))
-                            .for_each(|(l, h)| ntt_butterfly_slice(l, h, tw));
-                    } else {
-                        ntt_butterfly_slice(lo, hi, tw);
-                    }
-                });
+                    ntt_butterfly_slice(lo, hi, tw);
+                }
+            } else {
+                let active_blocks = block_active.iter().filter(|&&a| a).count();
+                let split_inner = half >= 4096 && active_blocks < num_threads;
+                buf.par_chunks_exact_mut(step)
+                    .enumerate()
+                    .for_each(|(q, block)| {
+                        if !block_active[q] {
+                            return;
+                        }
+                        let tw = F::domain_point(q << 1);
+                        let (lo, hi) = block.split_at_mut(half);
+                        if split_inner {
+                            lo.par_chunks_mut(4096)
+                                .zip(hi.par_chunks_mut(4096))
+                                .for_each(|(l, h)| ntt_butterfly_slice(l, h, tw));
+                        } else {
+                            ntt_butterfly_slice(lo, hi, tw);
+                        }
+                    });
+            }
         }
     }
 
     let num_cosets = 1usize << log_blowup;
-    if num_cosets == 1 {
-        return buf;
-    }
-    let mut out = F::zero_vec(k_len);
     let chunk = 4096.min(k_len);
-    if k_len >= 8192 {
-        out.par_chunks_mut(chunk)
+    if k_len >= 32768 {
+        dst.par_chunks_mut(chunk)
             .enumerate()
-            .for_each(|(cid, dst)| {
+            .for_each(|(cid, dst_chunk)| {
                 let base = cid * chunk;
-                dst.copy_from_slice(&buf[base..base + dst.len()]);
-                for coset in 1..num_cosets {
-                    let src = &buf[coset * k_len + base..coset * k_len + base + dst.len()];
-                    for (d, &s) in dst.iter_mut().zip(src) {
+                for coset in 0..num_cosets {
+                    let src = &buf[coset * k_len + base..coset * k_len + base + dst_chunk.len()];
+                    for (d, &s) in dst_chunk.iter_mut().zip(src) {
                         *d += s;
                     }
                 }
             });
     } else {
-        out.copy_from_slice(&buf[..k_len]);
-        for coset in 1..num_cosets {
+        for coset in 0..num_cosets {
             let src = &buf[coset * k_len..(coset + 1) * k_len];
-            for (d, &s) in out.iter_mut().zip(src) {
+            for (d, &s) in dst.iter_mut().zip(src) {
                 *d += s;
             }
         }
     }
-    out
 }
 
 /// Run all `stages` (`0..stages` top-down: `s = stages - 1` down to `0`) inside a single
