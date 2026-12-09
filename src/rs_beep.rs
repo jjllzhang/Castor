@@ -12,8 +12,8 @@
 
 use p3_maybe_rayon::prelude::*;
 
-use crate::alloc_util::{assume_init_vec, huge_uninit_vec};
-use crate::cantor_ntt::{encode, eval_point_for_index, transpose_encode_sparse};
+use crate::alloc_util::{assume_init_vec, fill_uninit_slice, huge_uninit_vec, write_slice};
+use crate::cantor_ntt::{encode, eval_point_for_index, transpose_encode_sparse_add_into};
 use crate::field::BinaryField;
 use crate::merkle::{MerkleTree, verify, write_fields};
 use crate::params::{
@@ -21,7 +21,7 @@ use crate::params::{
     min_without_replacement_queries, with_replacement_error_bits, without_replacement_error_bits,
 };
 use crate::poly::{
-    dot, eq_table, eval_halves_and_quad_step, eval_mle_points, fold_high_bit_into,
+    dot, eq_table, eval_halves_and_quad_step, eval_mle_points, fold_high_bit_inplace,
     scale_and_add_eq_tables, tensor_product,
 };
 use crate::{CastorError, ChallengeField as F, Digest, MultiOpening, Transcript};
@@ -479,29 +479,50 @@ impl InterleavedRsTable {
         let n = k_row << log_blowup;
         let leaf_width = vectors.len() * rows_per_vec;
 
-        let mut codewords = Vec::with_capacity(leaf_width);
+        let mut row_slices = Vec::with_capacity(leaf_width);
         for &vec in vectors {
             assert_eq!(vec.len(), vec_len);
             for row in vec.chunks_exact(k_row) {
-                codewords.push(encode(row, log_blowup));
+                row_slices.push(row);
             }
         }
+        // Parallelize across rows up to 16 MiB/row (`n <= 1_048_576`) so medium tables (e.g. k=24)
+        // avoid 8× sequential per-row Rayon barriers while preserving separate per-row allocations.
+        let codewords: Vec<Vec<F>> = if n <= 1_048_576 && n * leaf_width >= 32768 {
+            row_slices
+                .par_iter()
+                .map(|&row| encode(row, log_blowup))
+                .collect()
+        } else {
+            row_slices
+                .iter()
+                .map(|&row| encode(row, log_blowup))
+                .collect()
+        };
 
         let mut packed_uninit = huge_uninit_vec::<F>(n * leaf_width);
         let chunk_cols = n.min(256);
-        packed_uninit
-            .par_chunks_exact_mut(chunk_cols * leaf_width)
-            .enumerate()
-            .for_each(|(cid, dst_chunk)| {
-                let col_base = cid * chunk_cols;
-                for local_c in 0..chunk_cols {
-                    let col = col_base + local_c;
-                    let off = local_c * leaf_width;
-                    for (r, cw) in codewords.iter().enumerate() {
-                        dst_chunk[off + r].write(cw[col]);
-                    }
+        let write_chunk = |(cid, dst_chunk): (usize, &mut [core::mem::MaybeUninit<F>])| {
+            let col_base = cid * chunk_cols;
+            for local_c in 0..chunk_cols {
+                let col = col_base + local_c;
+                let off = local_c * leaf_width;
+                for (r, cw) in codewords.iter().enumerate() {
+                    dst_chunk[off + r].write(cw[col]);
                 }
-            });
+            }
+        };
+        if n * leaf_width >= 32768 {
+            packed_uninit
+                .par_chunks_exact_mut(chunk_cols * leaf_width)
+                .enumerate()
+                .for_each(write_chunk);
+        } else {
+            packed_uninit
+                .chunks_exact_mut(chunk_cols * leaf_width)
+                .enumerate()
+                .for_each(write_chunk);
+        }
         drop(codewords); // The transposed columns are all the tree needs.
         // SAFETY: Every column slot in `packed_uninit` was initialized above.
         let packed = unsafe { assume_init_vec(packed_uninit) };
@@ -637,9 +658,32 @@ impl RsBeepBackend {
         let inv_rate = 1usize << self.verifier.log_inv_rate;
 
         // Materialize joint message `W = (w; a_2; ...; a_c)` and initial linear weight `u_lin`.
-        let mut msg = Vec::with_capacity(inv_rate * k);
-        msg.extend_from_slice(&spectrum);
-        msg.extend_from_slice(spectra);
+        let total_msg = inv_rate * k;
+        let mut msg = if total_msg >= 65536 {
+            let mut msg_uninit = huge_uninit_vec::<F>(total_msg);
+            let chunk = k.min(16384);
+            let chunks_per_blk = k / chunk;
+            msg_uninit
+                .par_chunks_exact_mut(chunk)
+                .enumerate()
+                .for_each(|(cid, dst)| {
+                    let blk = cid / chunks_per_blk;
+                    let off = (cid % chunks_per_blk) * chunk;
+                    if blk == 0 {
+                        write_slice(dst, &spectrum[off..off + chunk]);
+                    } else {
+                        let s_off = (blk - 1) * k + off;
+                        write_slice(dst, &spectra[s_off..s_off + chunk]);
+                    }
+                });
+            // SAFETY: Every chunk of `msg_uninit` was initialized by `write_slice`.
+            unsafe { assume_init_vec(msg_uninit) }
+        } else {
+            let mut v = Vec::with_capacity(total_msg);
+            v.extend_from_slice(&spectrum);
+            v.extend_from_slice(spectra);
+            v
+        };
         let mut u_vec = materialize_initial_u(
             self.verifier.log_cols,
             self.verifier.log_inv_rate,
@@ -688,14 +732,9 @@ impl RsBeepBackend {
                     mu += etas[1 + j] * (t0 + alpha * (t0 + t1));
                 }
 
-                let mut next_msg = F::zero_vec(half);
-                let mut next_u = F::zero_vec(half);
-                fold_high_bit_into(m0, m1, alpha, &mut next_msg);
-                fold_high_bit_into(u0, u1, alpha, &mut next_u);
-                scale_and_add_eq_tables(&mut next_u, etas[0], &z_refs, &etas[1..]);
-
-                msg = next_msg;
-                u_vec = next_u;
+                fold_high_bit_inplace(&mut msg, alpha);
+                fold_high_bit_inplace(&mut u_vec, alpha);
+                scale_and_add_eq_tables(&mut u_vec, etas[0], &z_refs, &etas[1..]);
                 cur_vars = half_vars;
                 folds.push(BeepFoldStep {
                     half_tags,
@@ -778,10 +817,7 @@ impl RsBeepBackend {
                     .copied()
                     .zip(lambda_cols.iter().copied())
                     .collect();
-                let col_u = transpose_encode_sparse(&sparse_entries, cur_vars, cfg.log_blowup);
-                for (dst, src) in u_vec.iter_mut().zip(col_u) {
-                    *dst += src;
-                }
+                transpose_encode_sparse_add_into(&sparse_entries, &mut u_vec, cfg.log_blowup);
 
                 stages_proof.push(RsBeepStageProof {
                     root: next_root,
@@ -817,7 +853,7 @@ impl RsBeepBackend {
             stage0_dyn_opening: stage0_dyn_opening.expect("stage 0 dyn opening populated"),
             stage0_param_opening: stage0_param_opening.expect("stage 0 param opening populated"),
             stages: stages_proof,
-            final_message: msg,
+            final_message: msg.to_vec(),
         }
     }
 }
@@ -1125,13 +1161,38 @@ fn materialize_initial_u(
 ) -> Vec<F> {
     let k = 1usize << log_cols;
     let inv_rate = 1usize << log_inv_rate;
+    let total = inv_rate * k;
     let eq_r = eq_table(r);
-    let mut u_vec = F::zero_vec(inv_rate * k);
-    let mut beta_pow = gammas[0];
-    for blk in 0..inv_rate {
-        F::scale_slice(&eq_r, &mut u_vec[blk * k..(blk + 1) * k], beta_pow);
-        beta_pow *= beta;
+    let mut beta_pows = Vec::with_capacity(inv_rate);
+    let mut bp = gammas[0];
+    for _ in 0..inv_rate {
+        beta_pows.push(bp);
+        bp *= beta;
     }
+
+    let mut u_vec = if total >= 32768 {
+        let mut u_uninit = huge_uninit_vec::<F>(total);
+        let chunk = k.min(16384);
+        let chunks_per_blk = k / chunk;
+        u_uninit
+            .par_chunks_exact_mut(chunk)
+            .enumerate()
+            .for_each(|(cid, dst_u)| {
+                let blk = cid / chunks_per_blk;
+                let off = (cid % chunks_per_blk) * chunk;
+                let dst = fill_uninit_slice(dst_u, F::ZERO);
+                F::scale_slice(&eq_r[off..off + chunk], dst, beta_pows[blk]);
+            });
+        // SAFETY: Every chunk of `u_uninit` was initialized above.
+        unsafe { assume_init_vec(u_uninit) }
+    } else {
+        let mut u = F::zero_vec(total);
+        for (blk, &scale) in beta_pows.iter().enumerate() {
+            F::scale_slice(&eq_r, &mut u[blk * k..(blk + 1) * k], scale);
+        }
+        u
+    };
+
     if !prelock_points.is_empty() {
         let refs: Vec<&[F]> = prelock_points.iter().map(Vec::as_slice).collect();
         scale_and_add_eq_tables(&mut u_vec, F::ONE, &refs, &gammas[1..]);

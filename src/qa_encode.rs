@@ -194,6 +194,57 @@ mod avx512_qa {
         }
         let log_n = n_cols.ilog2() as usize;
         let base_ptr = buf.as_mut_ptr();
+
+        // Single-pass L1-fused Radix-16 (Radix-8 + Radix-2) when operating on 16 large
+        // super-columns (e.g. `k = 30` 8 MiB tiles split into 16 × 512 KiB subtrees),
+        // cutting DRAM traffic by 2×–4× without changing any arithmetic order.
+        if n_cols == 16 && col_bytes > 4096 {
+            let mut off = 0;
+            while off < col_bytes {
+                unsafe {
+                    let mut x_lo = [
+                        load_raw_soa512(base_ptr.add(off)),
+                        load_raw_soa512(base_ptr.add(col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(2 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(3 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(4 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(5 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(6 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(7 * col_bytes + off)),
+                    ];
+                    let mut x_hi = [
+                        load_raw_soa512(base_ptr.add(8 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(9 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(10 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(11 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(12 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(13 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(14 * col_bytes + off)),
+                        load_raw_soa512(base_ptr.add(15 * col_bytes + off)),
+                    ];
+                    if FORWARD {
+                        butterfly_t_radix8_soa(&mut x_lo);
+                        butterfly_t_radix8_soa(&mut x_hi);
+                        for k in 0..8 {
+                            butterfly_t_soa(&mut x_lo[k], &mut x_hi[k]);
+                        }
+                    } else {
+                        butterfly_u_radix8_soa(&mut x_lo);
+                        butterfly_u_radix8_soa(&mut x_hi);
+                        for k in 0..8 {
+                            butterfly_u_soa(&mut x_lo[k], &mut x_hi[k]);
+                        }
+                    }
+                    for k in 0..8 {
+                        store_raw_soa512(base_ptr.add(k * col_bytes + off), x_lo[k]);
+                        store_raw_soa512(base_ptr.add((k + 8) * col_bytes + off), x_hi[k]);
+                    }
+                }
+                off += 128;
+            }
+            return;
+        }
+
         let mut layer = 0;
 
         while layer + 3 <= log_n {
@@ -1147,6 +1198,10 @@ where
         let use_nt_work = block_elems * W::NUM_BYTES >= 16 * 1024 * 1024;
         let mut parity = AlignedBuf::<MaybeUninit<E>>::new_uninit(total_parity_elems);
         let mut work = AlignedBuf::<MaybeUninit<W>>::new_uninit(block_elems);
+        // Pre-fault strided scatter targets across disjoint 2 MiB-aligned chunks so multi-threaded
+        // Stage 1/2 scatter passes never collide on the same THP/PMD page-fault lock.
+        work.prefault_parallel();
+        parity.prefault_parallel();
 
         let tile_elems = tile_cols * rows;
         let tile_digests = 2 * tile_cols;
@@ -1160,6 +1215,9 @@ where
             let work_ptr = work.as_mut_ptr().cast::<W>() as usize;
             let num_threads = rayon_threads().max(1);
             let tile_chunk = (num_tiles / (num_threads * 2)).max(1);
+            let sub_elems = subtree_size * rows;
+            let block_s1_l2 =
+                tile_elems * W::NUM_BYTES > 2 * 1024 * 1024 && tile_cols > subtree_size && use_soa_w;
             sys_arena
                 .par_chunks_mut(tile_chunk * tile_digests)
                 .zip(witness.par_chunks(tile_chunk * tile_elems))
@@ -1174,16 +1232,33 @@ where
                         .enumerate()
                     {
                         let t = t_base + local_t;
-                        // 1a. Build systematic Merkle subtrees while `src_tile` is hot in L2!
-                        for (sub_block, leaf_chunk) in arena_slice
-                            .chunks_exact_mut(block_len)
-                            .zip(src_tile.chunks_exact(subtree_size * rows))
-                        {
-                            hash_and_build_subtree(&sys_key, &nkey, leaf_chunk, rows, sub_block);
+                        if block_s1_l2 {
+                            for ((sub_block, leaf_chunk), dst_sub) in arena_slice
+                                .chunks_exact_mut(block_len)
+                                .zip(src_tile.chunks_exact(sub_elems))
+                                .zip(tile_buf.chunks_exact_mut(sub_elems))
+                            {
+                                hash_and_build_subtree(&sys_key, &nkey, leaf_chunk, rows, sub_block);
+                                copy_aos_to_soa(leaf_chunk, dst_sub, true);
+                                transform_soa_forward_raw(dst_sub, subtree_size, rows, true);
+                            }
+                            transform_soa_supercols::<W, true>(
+                                &mut tile_buf,
+                                tile_cols / subtree_size,
+                                sub_elems,
+                            );
+                        } else {
+                            // 1a. Build systematic Merkle subtrees while `src_tile` is hot in L2!
+                            for (sub_block, leaf_chunk) in arena_slice
+                                .chunks_exact_mut(block_len)
+                                .zip(src_tile.chunks_exact(sub_elems))
+                            {
+                                hash_and_build_subtree(&sys_key, &nkey, leaf_chunk, rows, sub_block);
+                            }
+                            // 1b. Copy `src_tile` (AoS -> SoA) and run Forward Inner CRT (`T_low`).
+                            copy_aos_to_soa(src_tile, &mut tile_buf, use_soa_w);
+                            transform_soa_forward_raw(&mut tile_buf, tile_cols, rows, use_soa_w);
                         }
-                        // 1b. Copy `src_tile` (AoS -> SoA) and run Forward Inner CRT (`T_low`).
-                        copy_aos_to_soa(src_tile, &mut tile_buf, use_soa_w);
-                        transform_soa_forward_raw(&mut tile_buf, tile_cols, rows, use_soa_w);
                         // 1c. Scatter `tile_buf[s]` into striped `work[s * num_tiles + t]`.
                         unsafe {
                             scatter_tile_to_stripes(
@@ -1282,16 +1357,34 @@ where
         // Stage 3: FUSED Inverse Inner CRT (`U_low`, SoA -> AoS) + NATURAL-ORDER Merkle Subtree Hashing!
         {
             let par_arena = &mut subtrees[2 * sys_leaves..];
+            let sub_elems = subtree_size * rows;
+            let block_s3_l2 =
+                tile_elems * E::NUM_BYTES > 2 * 1024 * 1024 && tile_cols > subtree_size && use_soa_e;
             parity
                 .par_chunks_exact_mut(tile_elems)
                 .zip(par_arena.par_chunks_exact_mut(tile_digests))
                 .for_each(|(tile, arena_slice)| {
-                    transform_inverse_to_aos(tile, tile_cols, rows, use_soa_e);
-                    for (sub_block, leaf_chunk) in arena_slice
-                        .chunks_exact_mut(block_len)
-                        .zip(tile.chunks_exact(subtree_size * rows))
-                    {
-                        hash_and_build_subtree(&par_key, &nkey, leaf_chunk, rows, sub_block);
+                    if block_s3_l2 {
+                        transform_soa_supercols::<E, false>(
+                            tile,
+                            tile_cols / subtree_size,
+                            sub_elems,
+                        );
+                        for (sub_block, leaf_chunk) in arena_slice
+                            .chunks_exact_mut(block_len)
+                            .zip(tile.chunks_exact_mut(sub_elems))
+                        {
+                            transform_inverse_to_aos(leaf_chunk, subtree_size, rows, true);
+                            hash_and_build_subtree(&par_key, &nkey, leaf_chunk, rows, sub_block);
+                        }
+                    } else {
+                        transform_inverse_to_aos(tile, tile_cols, rows, use_soa_e);
+                        for (sub_block, leaf_chunk) in arena_slice
+                            .chunks_exact_mut(block_len)
+                            .zip(tile.chunks_exact(sub_elems))
+                        {
+                            hash_and_build_subtree(&par_key, &nkey, leaf_chunk, rows, sub_block);
+                        }
                     }
                 });
         }
@@ -1605,6 +1698,34 @@ fn copy_aos_to_soa<T: BinaryField>(src: &[T], dst: &mut [T], to_soa: bool) {
 }
 
 #[inline]
+fn transform_soa_supercols<T: BinaryField, const FORWARD: bool>(
+    buf: &mut [T],
+    n_sub: usize,
+    sub_elems: usize,
+) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl"
+    ))]
+    {
+        let bytes = T::as_bytes_mut(buf);
+        unsafe {
+            avx512_qa::transform_soa_raw::<FORWARD>(bytes, n_sub, sub_elems * T::NUM_BYTES);
+        }
+        return;
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl"
+    )))]
+    let _ = (buf, n_sub, sub_elems);
+}
+
+#[inline]
 fn transform_soa_forward_raw<T: BinaryField>(
     buf: &mut [T],
     n_cols: usize,
@@ -1892,5 +2013,57 @@ mod tests {
             32,
             Some((32, 16)),
         );
+        // Large-tile (`> 2 MiB`) L2-blocked Stage 1 + Stage 3 path (`tile_cols=4096, rows=64` -> 4 MiB tile)
+        verify_encoder_against_row_encode::<F4Poly128, F4Poly128, F4Poly128>(
+            13,
+            1,
+            64,
+            Some((4096, 2)),
+        );
+    }
+
+    #[test]
+    fn supercol_radix16_fused_matches_scalar() {
+        let mut rng = StdRng::seed_from_u64(0x1616);
+        let n_sub = 16usize;
+        let sub_elems = 512usize; // 512 * 16 B = 8192 B > 4096 B, triggers fused Radix-16 path
+        let total = n_sub * sub_elems;
+        let orig: Vec<F4Poly128> = (0..total).map(|_| F4Poly128::random(&mut rng)).collect();
+
+        for forward in [true, false] {
+            let mut expected = orig.clone();
+            if forward {
+                transform_scalar::<F4Poly128, true>(&mut expected, sub_elems);
+            } else {
+                transform_scalar::<F4Poly128, false>(&mut expected, sub_elems);
+            }
+
+            let mut actual = F4Poly128::zero_vec(total);
+            let use_soa = can_use_soa512::<F4Poly128>(sub_elems);
+            copy_aos_to_soa(&orig, &mut actual, use_soa);
+            if use_soa {
+                if forward {
+                    transform_soa_supercols::<F4Poly128, true>(&mut actual, n_sub, sub_elems);
+                } else {
+                    transform_soa_supercols::<F4Poly128, false>(&mut actual, n_sub, sub_elems);
+                }
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl"
+                ))]
+                unsafe {
+                    avx512_qa::convert_soa_to_aos_inplace::<F4Poly128>(F4Poly128::as_bytes_mut(
+                        &mut actual,
+                    ));
+                }
+            } else if forward {
+                forward_transform(&mut actual, sub_elems);
+            } else {
+                inverse_transform(&mut actual, sub_elems);
+            }
+            assert_eq!(actual, expected, "supercol Radix-16 mismatch (forward={forward})");
+        }
     }
 }

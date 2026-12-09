@@ -6,7 +6,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::slice;
 
-const HUGEPAGE_THRESHOLD: usize = 2 * 1024 * 1024; // 2 MiB
+const HUGEPAGE_THRESHOLD: usize = 32 * 1024 * 1024; // 32 MiB (avoid THP PMD lock contention on short-lived 2-16 MiB buffers)
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -103,7 +103,7 @@ pub(crate) unsafe fn slice_as_uninit_mut<T>(s: &mut [T]) -> &mut [MaybeUninit<T>
     unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<MaybeUninit<T>>(), s.len()) }
 }
 
-/// 64-byte (or 4096-byte for `>= 2 MiB`) aligned heap buffer backed by `MADV_HUGEPAGE` on Linux.
+/// 64-byte (or 4096-byte for `>= 32 MiB`) aligned heap buffer backed by `MADV_HUGEPAGE` on Linux.
 ///
 /// Guarantees 64-byte alignment of the base pointer so AVX-512 non-temporal streaming stores
 /// (`_mm512_stream_si512`) can scatter cache-line-multiple blocks with zero Read-For-Ownership.
@@ -142,6 +142,52 @@ impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
         };
         advise_hugepage(raw, bytes);
         Self { ptr, len, align }
+    }
+
+    /// Pre-fault backing pages in parallel across disjoint 2 MiB-aligned virtual address ranges
+    /// so subsequent strided multi-threaded scatter passes never collide on the same PMD/THP lock.
+    pub(crate) fn prefault_parallel(&mut self) {
+        let bytes = self.len.saturating_mul(size_of::<T>());
+        if bytes < HUGEPAGE_THRESHOLD {
+            return;
+        }
+        const HUGE_PAGE: usize = 2 * 1024 * 1024;
+        const PAGE: usize = 4096;
+        let base = self.ptr.as_ptr() as usize;
+        let end_addr = base + bytes;
+        let aligned_start = base.next_multiple_of(HUGE_PAGE).min(end_addr);
+
+        // Fault any unaligned leading partial 2 MiB page on the caller thread.
+        let mut addr = base;
+        while addr < aligned_start {
+            unsafe {
+                core::ptr::write_volatile(addr as *mut u8, 0);
+            }
+            addr += PAGE;
+        }
+        if aligned_start >= end_addr {
+            return;
+        }
+
+        let rem = end_addr - aligned_start;
+        let num_hp = rem.div_ceil(HUGE_PAGE);
+        let num_threads = p3_maybe_rayon::prelude::current_num_threads().max(1);
+        let hp_per_chunk = num_hp.div_ceil(num_threads).max(1);
+        let chunk_bytes = hp_per_chunk * HUGE_PAGE;
+        let num_chunks = rem.div_ceil(chunk_bytes);
+
+        use p3_maybe_rayon::prelude::*;
+        (0..num_chunks).into_par_iter().for_each(|cid| {
+            let start = aligned_start + cid * chunk_bytes;
+            let stop = (start + chunk_bytes).min(end_addr);
+            let mut p = start;
+            while p < stop {
+                unsafe {
+                    core::ptr::write_volatile(p as *mut u8, 0);
+                }
+                p += PAGE;
+            }
+        });
     }
 
     /// Convert this buffer into an initialized `AlignedBuf<T>` with zero copying.

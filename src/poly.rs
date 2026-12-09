@@ -27,9 +27,9 @@ pub(crate) fn eq_table(point: &[F]) -> Vec<F> {
     for (axis, &coordinate) in point.iter().enumerate() {
         let width = 1usize << axis;
         let (low, high) = weights[..2 * width].split_at_mut(width);
-        if width >= 4096 {
-            low.par_chunks_mut(2048)
-                .zip(high.par_chunks_mut(2048))
+        if width >= 16384 {
+            low.par_chunks_mut(4096)
+                .zip(high.par_chunks_mut(4096))
                 .for_each(|(lo, hi)| eq_expand_slice(lo, hi, coordinate));
         } else {
             eq_expand_slice(low, high, coordinate);
@@ -708,24 +708,34 @@ pub(crate) fn eval_mle_points(table: &[F], points: &[&[F]]) -> Vec<F> {
     let eq_los: Vec<Vec<F>> = points.iter().map(|p| eq_table(&p[..lo_bits])).collect();
     let eq_his: Vec<Vec<F>> = points.iter().map(|p| eq_table(&p[lo_bits..])).collect();
 
-    table
-        .par_chunks_exact(lo_len)
-        .enumerate()
-        .par_fold_reduce(
-            || F::zero_vec(num_pts),
-            |mut acc, (tile_id, slice)| {
-                for (p_idx, (elo, ehi)) in eq_los.iter().zip(&eq_his).enumerate() {
-                    acc[p_idx] += ehi[tile_id] * dot(elo, slice);
-                }
-                acc
-            },
-            |mut left, right| {
-                for (a, b) in left.iter_mut().zip(right) {
-                    *a += b;
-                }
-                left
-            },
-        )
+    if n >= 32768 {
+        table
+            .par_chunks_exact(lo_len)
+            .enumerate()
+            .par_fold_reduce(
+                || F::zero_vec(num_pts),
+                |mut acc, (tile_id, slice)| {
+                    for (p_idx, (elo, ehi)) in eq_los.iter().zip(&eq_his).enumerate() {
+                        acc[p_idx] += ehi[tile_id] * dot(elo, slice);
+                    }
+                    acc
+                },
+                |mut left, right| {
+                    for (a, b) in left.iter_mut().zip(right) {
+                        *a += b;
+                    }
+                    left
+                },
+            )
+    } else {
+        let mut acc = F::zero_vec(num_pts);
+        for (tile_id, slice) in table.chunks_exact(lo_len).enumerate() {
+            for (p_idx, (elo, ehi)) in eq_los.iter().zip(&eq_his).enumerate() {
+                acc[p_idx] += ehi[tile_id] * dot(elo, slice);
+            }
+        }
+        acc
+    }
 }
 
 /// Compute both the quadratic sumcheck message `[g(0) = <m0, u0>, c2 = <m0 + m1, u0 + u1>]`
@@ -771,7 +781,7 @@ pub(crate) fn eval_halves_and_quad_step(
     let eq_his: Vec<Vec<F>> = points.iter().map(|p| eq_table(&p[lo_bits..])).collect();
     let num_tiles = n / lo_len;
 
-    let eval_tile = |tile_id: usize| -> ([F; 2], Vec<[F; 2]>) {
+    let accum_tile = |mut acc: ([F; 2], Vec<[F; 2]>), tile_id: usize| -> ([F; 2], Vec<[F; 2]>) {
         let off = tile_id * lo_len;
         let m0_s = &m0[off..off + lo_len];
         let m1_s = &m1[off..off + lo_len];
@@ -819,12 +829,14 @@ pub(crate) fn eval_halves_and_quad_step(
             }
         };
 
-        let mut tags = vec![[F::ZERO; 2]; num_pts];
+        acc.0[0] += g0;
+        acc.0[1] += c2;
         for (p_idx, (elo, ehi)) in eq_los.iter().zip(&eq_his).enumerate() {
             let hi_w = ehi[tile_id];
-            tags[p_idx] = [hi_w * dot(elo, m0_s), hi_w * dot(elo, m1_s)];
+            acc.1[p_idx][0] += hi_w * dot(elo, m0_s);
+            acc.1[p_idx][1] += hi_w * dot(elo, m1_s);
         }
-        ([g0, c2], tags)
+        acc
     };
 
     let merge = |mut a: ([F; 2], Vec<[F; 2]>), b: ([F; 2], Vec<[F; 2]>)| {
@@ -837,19 +849,21 @@ pub(crate) fn eval_halves_and_quad_step(
         a
     };
 
-    if num_tiles >= 4 {
+    if n >= 32768 {
         (0..num_tiles)
             .into_par_iter()
-            .map(eval_tile)
-            .par_fold_reduce(|| ([F::ZERO; 2], vec![[F::ZERO; 2]; num_pts]), merge, merge)
+            .par_fold_reduce(
+                || ([F::ZERO; 2], vec![[F::ZERO; 2]; num_pts]),
+                accum_tile,
+                merge,
+            )
     } else {
-        (0..num_tiles)
-            .map(eval_tile)
-            .fold(([F::ZERO; 2], vec![[F::ZERO; 2]; num_pts]), merge)
+        (0..num_tiles).fold(([F::ZERO; 2], vec![[F::ZERO; 2]; num_pts]), accum_tile)
     }
 }
 
 /// High-bit binary fold: `dst[i] = lo[i] + alpha * (lo[i] + hi[i])`.
+#[cfg(test)]
 pub(crate) fn fold_high_bit_into(lo: &[F], hi: &[F], alpha: F, dst: &mut [F]) {
     let n = dst.len();
     assert_eq!(lo.len(), n);
@@ -890,13 +904,65 @@ pub(crate) fn fold_high_bit_into(lo: &[F], hi: &[F], alpha: F, dst: &mut [F]) {
         }
     };
 
-    if n >= 8192 {
-        dst.par_chunks_mut(2048)
-            .zip(lo.par_chunks(2048).zip(hi.par_chunks(2048)))
+    if n >= 32768 {
+        dst.par_chunks_mut(4096)
+            .zip(lo.par_chunks(4096).zip(hi.par_chunks(4096)))
             .for_each(fold_chunk);
     } else {
         fold_chunk((dst, (lo, hi)));
     }
+}
+
+/// In-place high-bit binary fold: `values[i] = values[i] + alpha * (values[i] + values[half + i])`,
+/// then truncates `values` to `half` without heap reallocation or `munmap` TLB shootdowns.
+pub(crate) fn fold_high_bit_inplace(values: &mut Vec<F>, alpha: F) {
+    let total = values.len();
+    assert!(total >= 2 && total.is_multiple_of(2));
+    let half = total / 2;
+    let (lo, hi) = values.split_at_mut(half);
+
+    let fold_chunk = |(l, h): (&mut [F], &[F])| {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        if l.len() >= 4 {
+            use crate::field::simd::avx512::{
+                broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
+            };
+            use core::arch::x86_64::_mm512_xor_si512;
+            let (lc, lt) = l.as_chunks_mut::<4>();
+            let (hc, ht) = h.as_chunks::<4>();
+            unsafe {
+                let a = broadcast_128x4(alpha);
+                let a_sum = prep_sum_128x4(a);
+                for (lv, hv) in lc.iter_mut().zip(hc) {
+                    let lo_v = load_128x4(lv.as_ptr());
+                    let hi_v = load_128x4(hv.as_ptr());
+                    let diff = _mm512_xor_si512(lo_v, hi_v);
+                    let out = _mm512_xor_si512(lo_v, mul_128x4_prepped(diff, a, a_sum));
+                    store_128x4(lv.as_mut_ptr(), out);
+                }
+            }
+            for (lv, &hv) in lt.iter_mut().zip(ht) {
+                *lv = *lv + alpha * (*lv + hv);
+            }
+            return;
+        }
+        for (lv, &hv) in l.iter_mut().zip(h) {
+            *lv = *lv + alpha * (*lv + hv);
+        }
+    };
+
+    if half >= 32768 {
+        lo.par_chunks_mut(4096)
+            .zip(hi.par_chunks(4096))
+            .for_each(fold_chunk);
+    } else {
+        fold_chunk((lo, hi));
+    }
+    values.truncate(half);
 }
 
 /// Update `dst[i] = scale_prev * dst[i] + ∑_j weights[j] * eq(points[j], i)` in a single
@@ -932,7 +998,6 @@ pub(crate) fn scale_and_add_eq_tables(
 
     let inner_bits = vars.min(9);
     let inner_len = 1usize << inner_bits;
-    let num_tiles = n / inner_len;
     let inner_tables: Vec<Vec<F>> = points.iter().map(|p| eq_table(&p[..inner_bits])).collect();
     let outer_tables: Vec<Vec<F>> = points
         .iter()
@@ -956,23 +1021,34 @@ pub(crate) fn scale_and_add_eq_tables(
             use crate::field::simd::avx512::{
                 Acc128x4, broadcast_128x4, load_128x4, prep_sum_128x4, store_128x4,
             };
-            let prepped: Vec<_> = outer_tables
-                .iter()
-                .map(|o| unsafe {
-                    let b = broadcast_128x4(o[tile_id]);
-                    (b, prep_sum_128x4(b))
-                })
-                .collect();
             unsafe {
                 let sp = broadcast_128x4(scale_prev);
                 let sp_sum = prep_sum_128x4(sp);
+                let mut prepped_stack = [(sp, sp_sum); 8];
+                let prepped_heap: Vec<_>;
+                let prepped: &[_] = if outer_tables.len() <= prepped_stack.len() {
+                    for (slot, o) in prepped_stack.iter_mut().zip(&outer_tables) {
+                        let b = broadcast_128x4(o[tile_id]);
+                        *slot = (b, prep_sum_128x4(b));
+                    }
+                    &prepped_stack[..outer_tables.len()]
+                } else {
+                    prepped_heap = outer_tables
+                        .iter()
+                        .map(|o| {
+                            let b = broadcast_128x4(o[tile_id]);
+                            (b, prep_sum_128x4(b))
+                        })
+                        .collect();
+                    &prepped_heap
+                };
                 let mut i = 0;
                 while i < inner_len {
                     let mut acc = Acc128x4::zero();
                     if scale_prev != F::ZERO {
                         acc.mac_prepped(load_128x4(slice.as_ptr().add(i)), sp, sp_sum);
                     }
-                    for (inner, &(b, s)) in inner_tables.iter().zip(&prepped) {
+                    for (inner, &(b, s)) in inner_tables.iter().zip(prepped) {
                         acc.mac_prepped(load_128x4(inner.as_ptr().add(i)), b, s);
                     }
                     store_128x4(slice.as_mut_ptr().add(i), acc.reduce());
@@ -993,7 +1069,7 @@ pub(crate) fn scale_and_add_eq_tables(
         }
     };
 
-    if num_tiles >= 8 {
+    if n >= 32768 {
         dst.par_chunks_exact_mut(inner_len)
             .enumerate()
             .for_each(process_tile);
@@ -1131,6 +1207,9 @@ mod tests {
             let mut folded_u = F::zero_vec(n);
             fold_high_bit_into(&m0, &m1, alpha, &mut folded_m);
             fold_high_bit_into(&u0, &u1, alpha, &mut folded_u);
+            let mut inplace_m = [m0.as_slice(), m1.as_slice()].concat();
+            fold_high_bit_inplace(&mut inplace_m, alpha);
+            assert_eq!(inplace_m, folded_m);
             let mu = exp_g0 + dot(&m1, &u1);
             let g_alpha = g0 + alpha * (mu + c2 + alpha * c2);
             assert_eq!(dot(&folded_m, &folded_u), g_alpha);
