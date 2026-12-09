@@ -14,17 +14,13 @@ pub(crate) struct ColumnVerifier {
     pub(crate) code_id: Digest,
 }
 
-pub(crate) struct Code<E, M> {
+pub(crate) struct Code {
     pub(crate) verifier: ColumnVerifier,
-    rows: QaEncoder<E, M>,
+    rows: QaEncoder<F, F>,
 }
 
-impl<E, M> Code<E, M>
-where
-    E: BinaryField,
-    M: EmbedInto<E>,
-{
-    pub(crate) fn new(params: PcsParams, spectra: Vec<M>) -> Result<Self, CastorError> {
+impl Code {
+    pub(crate) fn new(params: PcsParams, spectra: Vec<F>) -> Result<Self, CastorError> {
         if spectra.len() != params.encoded_cols() - params.cols() {
             return Err(CastorError::InvalidParameters(
                 "spectra have the wrong length",
@@ -32,7 +28,7 @@ where
         }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"castor/spectra/v2");
-        hasher.update(&(M::NUM_BYTES as u64).to_le_bytes());
+        hasher.update(&(F::NUM_BYTES as u64).to_le_bytes());
         update_fields(&mut hasher, &spectra);
         let id = *hasher.finalize().as_bytes();
         let rows = QaEncoder::new(params.log_cols(), params.log_inv_rate(), spectra);
@@ -45,10 +41,10 @@ where
         })
     }
 
-    pub(crate) fn commit<W: EmbedInto<E>>(
+    pub(crate) fn commit<W: EmbedInto<F>>(
         &self,
         witness: Vec<W>,
-    ) -> Result<(Digest, CommitmentData<W, E>), CastorError> {
+    ) -> Result<(Digest, CommitmentData<W>), CastorError> {
         self.check_witness(&witness)?;
         let rows = self.verifier.params.rows();
         let (parity, tree) = self.rows.encode_and_commit(&witness, rows);
@@ -67,26 +63,21 @@ where
 
     pub(crate) fn commit_full(
         &self,
-        witness: Vec<E>,
-    ) -> Result<(Digest, CommitmentData<E, E>), CastorError> {
-        self.commit::<E>(witness)
+        witness: Vec<F>,
+    ) -> Result<(Digest, CommitmentData<F>), CastorError> {
+        self.commit::<F>(witness)
     }
 
     fn check_witness<W: BinaryField>(&self, witness: &[W]) -> Result<(), CastorError> {
         if witness.len() != self.verifier.params.num_values() {
             return Err(CastorError::InvalidInput("witness has the wrong length"));
         }
-        if E::NUM_BYTES != W::NUM_BYTES.max(M::NUM_BYTES) {
-            return Err(CastorError::InvalidInput(
-                "codeword field must match the wider of witness and multiplier",
-            ));
-        }
         Ok(())
     }
 
     pub(crate) fn check_input<W>(
         &self,
-        data: &CommitmentData<W, E>,
+        data: &CommitmentData<W>,
         point: &[F],
     ) -> Result<(), CastorError> {
         if data.params != self.verifier.params
@@ -102,7 +93,7 @@ where
 }
 
 impl ColumnVerifier {
-    pub(crate) fn begin<W: BinaryField, E: BinaryField>(
+    pub(crate) fn begin<W: BinaryField>(
         &self,
         transcript: &mut Transcript,
         scheme: &[u8],
@@ -118,13 +109,13 @@ impl ColumnVerifier {
             p.log_inv_rate(),
             p.num_queries(),
             p.cap_log(),
-            E::NUM_BYTES,
+            F::NUM_BYTES,
         ];
         transcript.absorb(
             b"shape",
             &shape.map(|v| v as u64).map(u64::to_le_bytes).concat(),
         );
-        if W::NUM_BYTES != E::NUM_BYTES {
+        if W::NUM_BYTES != F::NUM_BYTES {
             transcript.absorb(b"systematic-width", &(W::NUM_BYTES as u64).to_le_bytes());
         }
         transcript.absorb(b"spectra", &self.code_id);
@@ -133,11 +124,11 @@ impl ColumnVerifier {
         transcript.absorb_fields(b"value", &[y]);
     }
 
-    pub(crate) fn verify_columns<W: BinaryField, E: BinaryField>(
+    pub(crate) fn verify_columns<W: BinaryField>(
         &self,
         root: &Digest,
         indices: &[usize],
-        opening: &MainOpening<W, E>,
+        opening: &MainOpening<W, F>,
     ) -> Result<(), CastorError> {
         if verify_split(
             root,
@@ -155,28 +146,28 @@ impl ColumnVerifier {
     }
 }
 
-pub(crate) fn sample_spectra<M: BinaryField>(params: PcsParams, rng: &mut impl Rng) -> Vec<M> {
+pub(crate) fn sample_spectra(params: PcsParams, rng: &mut impl Rng) -> Vec<F> {
     (params.cols()..params.encoded_cols())
-        .map(|_| M::random(rng))
+        .map(|_| F::random(rng))
         .collect()
 }
 
 /// Retained witness, natural-order encoded parity columns, and Merkle tree required to open a commitment.
-pub struct CommitmentData<W, E> {
+pub struct CommitmentData<W = F> {
     pub(crate) witness: Vec<W>,
     /// Parity blocks only (`(inv_rate - 1) * cols * rows`) in natural column order `K..cK`.
-    parity: AlignedBuf<E>,
+    parity: AlignedBuf<F>,
     tree: MerkleTree,
     params: PcsParams,
     code_id: Digest,
 }
 
-impl<W: BinaryField, E: BinaryField> CommitmentData<W, E> {
+impl<W: BinaryField> CommitmentData<W> {
     pub fn root(&self) -> Digest {
         self.tree.root()
     }
 
-    pub(crate) fn open_columns(&self, indices: &[usize]) -> MainOpening<W, E> {
+    pub(crate) fn open_columns(&self, indices: &[usize]) -> MainOpening<W, F> {
         self.tree.open_split(
             &self.witness,
             &self.parity,

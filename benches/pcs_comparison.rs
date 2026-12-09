@@ -1,8 +1,8 @@
 use std::{hint::black_box, time::Duration};
 
 use castor::{
-    BinaryField, BrakedownQaPcs, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64,
-    FriConfig, PcsParams, ProximityBoundMode, ProximityBudget, QuasarQaPcs, Transcript,
+    BinaryField, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64, FriConfig,
+    PcsParams, ProximityBoundMode, ProximityBudget, QuasarQaPcs, Transcript,
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use rand::{SeedableRng, rngs::StdRng};
@@ -33,41 +33,9 @@ fn transcript() -> Transcript {
     Transcript::new(b"castor/criterion")
 }
 
-fn brakedown(criterion: &mut Criterion, m: usize, c: usize) {
-    let (witness, point) = fixture::<F4Poly32>(m);
-    let pcs = BrakedownQaPcs::<F>::setup(params(m, m / 2, c), &mut StdRng::seed_from_u64(SEED ^ 1))
-        .unwrap();
-    let (root, data) = pcs.commit(witness.clone()).unwrap();
-    let value = pcs.evaluate(&data, &point).unwrap();
-    let (proof, _) = pcs.eval(&data, &point, value, &mut transcript()).unwrap();
-    pcs.verify(&root, &point, value, &proof, &mut transcript())
-        .unwrap();
-    let mut group = criterion.benchmark_group(format!("brakedown/m{m}/c{c}/f4poly32"));
-    group.throughput(Throughput::Elements(1 << m));
-    group.bench_function("commit", |b| {
-        b.iter_batched(
-            || witness.clone(),
-            |table| black_box(pcs.commit(table).unwrap()),
-            BatchSize::LargeInput,
-        )
-    });
-    group.bench_function("eval", |b| {
-        b.iter(|| black_box(pcs.eval(&data, &point, value, &mut transcript()).unwrap()))
-    });
-    group.bench_function("verify", |b| {
-        b.iter(|| {
-            black_box(
-                pcs.verify(&root, &point, value, &proof, &mut transcript())
-                    .unwrap(),
-            )
-        })
-    });
-    group.finish();
-}
-
 fn quasar<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
     let (witness, point) = fixture::<W>(m);
-    let pcs = QuasarQaPcs::<F>::setup(
+    let pcs = QuasarQaPcs::setup(
         params(m, 5, c),
         FriConfig::default(),
         &mut StdRng::seed_from_u64(SEED ^ 1),
@@ -107,7 +75,6 @@ fn quasar<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
 fn pcs_comparison(criterion: &mut Criterion) {
     for m in [16, 20] {
         for c in [2, 4] {
-            brakedown(criterion, m, c);
             quasar::<F4Poly32>(criterion, m, c);
         }
     }

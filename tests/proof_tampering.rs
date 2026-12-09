@@ -1,7 +1,6 @@
 use castor::{
-    BinaryField, BrakedownProof, BrakedownQaPcs, CastorError, ChallengeField as F, F4Poly16,
-    F4Poly64, FriConfig, MainOpening, MultiOpening, PcsParams, QuasarProof, QuasarQaPcs,
-    Transcript, VerifyTimings,
+    BinaryField, CastorError, ChallengeField as F, F4Poly16, FriConfig, MainOpening, MultiOpening,
+    PcsParams, QuasarProof, QuasarQaPcs, Transcript, VerifyTimings,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -25,7 +24,7 @@ impl ByteFlip {
         self.bytes(T::as_bytes_mut(fields));
     }
 
-    fn main_opening<W: BinaryField, E: BinaryField>(&mut self, opening: &mut MainOpening<W, E>) {
+    fn main_opening<W: BinaryField>(&mut self, opening: &mut MainOpening<W, F>) {
         self.fields(&mut opening.systematic);
         self.fields(&mut opening.parity);
         self.bytes(opening.siblings.as_flattened_mut());
@@ -77,32 +76,6 @@ fn assert_siblings_and_cap<T>(opening: &MultiOpening<T>) {
 }
 
 #[test]
-fn brakedown_rejects_a_flip_at_every_serialized_proof_byte() {
-    let params = PcsParams::new(5, 2, 2, 8, 1).unwrap();
-    let pcs = BrakedownQaPcs::<F4Poly64>::setup(params, &mut StdRng::seed_from_u64(42)).unwrap();
-    let (witness, point) = fixture_inputs(params);
-    let (root, data) = pcs.commit(witness).unwrap();
-    let y = pcs.evaluate(&data, &point).unwrap();
-    let transcript = || Transcript::new(b"brakedown/byte-tampering");
-    let (proof, _) = pcs.eval(&data, &point, y, &mut transcript()).unwrap();
-    assert!(!proof.columns.systematic.is_empty());
-    assert!(!proof.columns.parity.is_empty());
-    assert!(!proof.columns.siblings.is_empty());
-    assert!(!proof.columns.cap.is_empty());
-
-    assert_rejects_each_serialized_byte(
-        &proof,
-        BrakedownProof::to_bytes,
-        |proof, flip| {
-            flip.fields(&mut proof.proximity_row);
-            flip.fields(&mut proof.evaluation_row);
-            flip.main_opening(&mut proof.columns);
-        },
-        |proof| pcs.verify(&root, &point, y, proof, &mut transcript()),
-    );
-}
-
-#[test]
 fn quasar_rejects_a_flip_at_every_serialized_proof_byte() {
     let params = PcsParams::new(7, 2, 2, 8, 1).unwrap();
     // The 2/2/1 fold schedule and rate 1/4 leave room for a sibling and cap at every layer.
@@ -112,7 +85,7 @@ fn quasar_rejects_a_flip_at_every_serialized_proof_byte() {
         queries: 1,
         cap_log: 1,
     };
-    let pcs = QuasarQaPcs::<F4Poly64>::setup(params, fri, &mut StdRng::seed_from_u64(39)).unwrap();
+    let pcs = QuasarQaPcs::setup(params, fri, &mut StdRng::seed_from_u64(39)).unwrap();
     let (witness, point) = fixture_inputs(params);
     let (root, data) = pcs.commit(witness).unwrap();
     let transcript = || Transcript::new(b"quasar/byte-tampering");

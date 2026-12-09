@@ -1,22 +1,15 @@
-//! Reproducible per-phase benchmark of the two Castor PCS openings.
+//! Reproducible per-phase benchmark of Castor PCS openings.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
 
 use castor::{
-    BinaryField, BrakedownQaPcs, ChallengeField as F, EmbedInto, EvalTimings, F4Poly16, F4Poly32,
-    F4Poly64, FriConfig, PcsParams, ProofSizeBreakdown, ProximityBoundMode, ProximityBudget,
-    QuasarQaPcs, Transcript, VerifyTimings,
+    BinaryField, ChallengeField as F, EmbedInto, EvalTimings, F4Poly16, F4Poly32, F4Poly64,
+    FriConfig, PcsParams, ProofSizeBreakdown, ProximityBoundMode, ProximityBudget, QuasarQaPcs,
+    Transcript, VerifyTimings,
 };
 use clap::{Parser, ValueEnum};
 use rand::{SeedableRng, rngs::StdRng};
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Scheme {
-    Brakedown,
-    Quasar,
-    Both,
-}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Bound {
@@ -38,19 +31,14 @@ impl From<Bound> for ProximityBoundMode {
 #[derive(Parser)]
 #[command(about = "Benchmark QA multilinear commitments and authenticated evaluations")]
 struct Args {
-    #[arg(long, value_enum, default_value = "both")]
-    scheme: Scheme,
     #[arg(long, default_value_t = 20)]
     m: usize,
-    /// Log row count for Quasar. Brakedown uses floor(m/2).
     #[arg(long, default_value_t = 5)]
     r: usize,
     #[arg(long, default_value_t = 2)]
     c: usize,
     #[arg(long, default_value_t = 32)]
     witness_bits: usize,
-    #[arg(long, default_value_t = 128)]
-    mult_bits: usize,
     #[arg(long, value_enum, default_value = "ca")]
     bound_mode: Bound,
     #[arg(long, default_value_t = 103)]
@@ -81,21 +69,21 @@ fn samples<W: BinaryField>(rng: &mut StdRng, count: usize) -> Vec<W> {
     (0..count).map(|_| W::random(rng)).collect()
 }
 
-fn geometry(args: &Args, log_rows: usize) -> Result<(PcsParams, ProximityBudget), Box<dyn Error>> {
-    if log_rows >= args.m {
+fn geometry(args: &Args) -> Result<(PcsParams, ProximityBudget), Box<dyn Error>> {
+    if args.r >= args.m {
         return Err("row variables must be fewer than total variables".into());
     }
     let budget = ProximityBudget::derive(
-        args.m - log_rows,
+        args.m - args.r,
         args.c,
-        args.mult_bits,
+        128,
         args.bound_mode.into(),
         args.statistical_bits,
         None,
     )?;
     let params = PcsParams::new(
         args.m,
-        log_rows,
+        args.r,
         args.c.ilog2() as usize,
         args.queries.unwrap_or(budget.queries),
         args.main_cap_log,
@@ -103,15 +91,9 @@ fn geometry(args: &Args, log_rows: usize) -> Result<(PcsParams, ProximityBudget)
     Ok((params, budget))
 }
 
-fn print_config(
-    args: &Args,
-    scheme: &str,
-    params: PcsParams,
-    budget: ProximityBudget,
-    storage_bits: usize,
-) {
+fn print_config(args: &Args, params: PcsParams, budget: ProximityBudget) {
     println!(
-        "\n{scheme} | m={} N={} h={} K={} c={} L={} | threads={} seed={}",
+        "\nQuasar | m={} N={} h={} K={} c={} L={} | threads={} seed={}",
         params.ell(),
         params.num_values(),
         params.rows(),
@@ -122,8 +104,8 @@ fn print_config(
         args.seed
     );
     println!(
-        "  field bits  witness={} multiplier={} commitment={} challenge=128",
-        args.witness_bits, args.mult_bits, storage_bits
+        "  field bits  witness={} commitment=128 challenge=128",
+        args.witness_bits
     );
     println!(
         "  bounds  mode={:?} delta={:.2} e={} t={} projection_bits={:.3} distance_failure_bits={:.3}",
@@ -152,7 +134,6 @@ fn ms(t: Duration) -> f64 {
 
 fn print_size(size: ProofSizeBreakdown) {
     for (label, bytes) in [
-        ("Row combinations", size.row_combinations),
         ("Row evaluations", size.row_evaluations),
         ("Spectrum commitment", size.spectrum_root),
         ("Opened main columns", size.opened_main_columns),
@@ -202,9 +183,8 @@ fn report(
         ms(eval.fri_opening)
     );
     println!(
-        "  Verify ms  main_auth={:.3} reencode={:.3} selector_lookup={:.3} FRI={:.3}",
+        "  Verify ms  main_auth={:.3} selector_lookup={:.3} FRI={:.3}",
         ms(verify.main_authentication),
-        ms(verify.reencode),
         ms(verify.selector_lookup),
         ms(verify.fri_verification)
     );
@@ -213,94 +193,54 @@ fn report(
     }
 }
 
-fn run<W, E, M>(args: &Args) -> Result<(), Box<dyn Error>>
-where
-    W: EmbedInto<E> + EmbedInto<F>,
-    E: EmbedInto<F>,
-    M: EmbedInto<E> + EmbedInto<F>,
-{
+fn run<W: EmbedInto<F>>(args: &Args) -> Result<(), Box<dyn Error>> {
     let mut rng = StdRng::seed_from_u64(args.seed);
     let witness = samples::<W>(&mut rng, 1 << args.m);
     let point = samples::<F>(&mut rng, args.m);
     let transcript = || Transcript::new(b"castor/benchmark");
     let input = [witness.len(), witness.len() * W::NUM_BYTES];
-    if args.scheme != Scheme::Quasar {
-        let (params, budget) = geometry(args, args.m / 2)?;
-        print_config(args, "Brakedown", params, budget, E::NUM_BYTES * 8);
+
+    let (params, budget) = geometry(args)?;
+    let fri = FriConfig {
+        log_blowup: args.fri_log_blowup,
+        fold_step: args.fri_fold_step,
+        queries: args.fri_queries,
+        cap_log: args.fri_cap_log,
+    };
+    print_config(args, params, budget);
+    let fri_budget = fri.budget(params.log_cols())?;
+    println!(
+        "  FRI  B={} fold_step={} paths={} cap_log={} backend_bits={:.3}",
+        1 << fri.log_blowup,
+        fri.fold_step,
+        fri.initial_queries(params.log_cols()),
+        fri.cap_log,
+        fri_budget.total_bits
+    );
+    let start = Instant::now();
+    let pcs = QuasarQaPcs::setup(params, fri, &mut StdRng::seed_from_u64(args.seed ^ 1))?;
+    println!("  setup_ms={:.3}", ms(start.elapsed()));
+    let verifier = pcs.verifier();
+    for i in 0..args.warmup + args.iters {
+        let table = witness.clone();
         let start = Instant::now();
-        let pcs = BrakedownQaPcs::<E, M>::setup(params, &mut StdRng::seed_from_u64(args.seed ^ 1))?;
-        println!("  setup_ms={:.3}", ms(start.elapsed()));
-        for i in 0..args.warmup + args.iters {
-            let table = witness.clone();
-            let start = Instant::now();
-            let (root, data) = pcs.commit::<W>(table)?;
-            let commit = start.elapsed();
-            let start = Instant::now();
-            let value = pcs.evaluate::<W>(&data, &point)?;
-            let claim_time = start.elapsed();
-            let start = Instant::now();
-            let (proof, eval) = pcs.eval::<W>(&data, &point, value, &mut transcript())?;
-            let open = start.elapsed();
-            let start = Instant::now();
-            let verify = pcs.verify(&root, &point, value, &proof, &mut transcript())?;
-            let check = start.elapsed();
-            if i >= args.warmup {
-                println!("  claim_evaluation_ms={:.3}", ms(claim_time));
-                report(
-                    i + 1 - args.warmup,
-                    [commit, open, check],
-                    eval,
-                    verify,
-                    proof.size(),
-                    input,
-                );
-            }
-        }
-    }
-    if args.scheme != Scheme::Brakedown {
-        let (params, budget) = geometry(args, args.r)?;
-        let fri = FriConfig {
-            log_blowup: args.fri_log_blowup,
-            fold_step: args.fri_fold_step,
-            queries: args.fri_queries,
-            cap_log: args.fri_cap_log,
-        };
-        print_config(args, "Quasar", params, budget, E::NUM_BYTES * 8);
-        let fri_budget = fri.budget(params.log_cols())?;
-        println!(
-            "  FRI  B={} fold_step={} paths={} cap_log={} backend_bits={:.3}",
-            1 << fri.log_blowup,
-            fri.fold_step,
-            fri.initial_queries(params.log_cols()),
-            fri.cap_log,
-            fri_budget.total_bits
-        );
+        let (root, data) = pcs.commit::<W>(table)?;
+        let commit = start.elapsed();
         let start = Instant::now();
-        let pcs =
-            QuasarQaPcs::<E, M>::setup(params, fri, &mut StdRng::seed_from_u64(args.seed ^ 1))?;
-        println!("  setup_ms={:.3}", ms(start.elapsed()));
-        let verifier = pcs.verifier();
-        for i in 0..args.warmup + args.iters {
-            let table = witness.clone();
-            let start = Instant::now();
-            let (root, data) = pcs.commit::<W>(table)?;
-            let commit = start.elapsed();
-            let start = Instant::now();
-            let (value, proof, eval) = pcs.eval::<W>(&data, &point, &mut transcript())?;
-            let open = start.elapsed();
-            let start = Instant::now();
-            let verify = verifier.verify(&root, &point, value, &proof, &mut transcript())?;
-            let check = start.elapsed();
-            if i >= args.warmup {
-                report(
-                    i + 1 - args.warmup,
-                    [commit, open, check],
-                    eval,
-                    verify,
-                    proof.size(),
-                    input,
-                );
-            }
+        let (value, proof, eval) = pcs.eval::<W>(&data, &point, &mut transcript())?;
+        let open = start.elapsed();
+        let start = Instant::now();
+        let verify = verifier.verify(&root, &point, value, &proof, &mut transcript())?;
+        let check = start.elapsed();
+        if i >= args.warmup {
+            report(
+                i + 1 - args.warmup,
+                [commit, open, check],
+                eval,
+                verify,
+                proof.size(),
+                input,
+            );
         }
     }
     Ok(())
@@ -324,18 +264,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.threads != 1 {
         return Err("set --threads 1 with --no-default-features".into());
     }
-    type B64 = F4Poly64;
-    match (args.witness_bits, args.mult_bits) {
-        (16, 128) => run::<F4Poly16, F, F>(&args),
-        (32, 128) => run::<F4Poly32, F, F>(&args),
-        (64, 128) => run::<B64, F, F>(&args),
-        (128, 128) => run::<F, F, F>(&args),
-        (16, 64) if args.c == 4 => run::<F4Poly16, B64, B64>(&args),
-        (32, 64) if args.c == 4 => run::<F4Poly32, B64, B64>(&args),
-        (64, 64) if args.c == 4 => run::<B64, B64, B64>(&args),
-        (128, 64) if args.c == 4 => run::<F, F, B64>(&args),
-        _ => {
-            Err("expected witness bits 16/32/64/128 and multiplier bits 128, or 64 with c=4".into())
-        }
+    match args.witness_bits {
+        16 => run::<F4Poly16>(&args),
+        32 => run::<F4Poly32>(&args),
+        64 => run::<F4Poly64>(&args),
+        128 => run::<F>(&args),
+        _ => Err("expected witness bits 16/32/64/128".into()),
     }
 }

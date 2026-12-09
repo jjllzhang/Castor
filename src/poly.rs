@@ -131,42 +131,6 @@ pub(crate) fn dot<S: EmbedInto<F>>(weights: &[F], values: &[S]) -> F {
         .sum()
 }
 
-/// Compute `(dot(a, values), dot(b, values))` in a single pass over `values`, embedding `values`
-/// once and sharing `prep_sum_128x4(val)` across both accumulators.
-pub(crate) fn dot_pair<S: EmbedInto<F>>(a: &[F], b: &[F], values: &[S]) -> (F, F) {
-    assert_eq!(a.len(), values.len());
-    assert_eq!(b.len(), values.len());
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
-    ))]
-    {
-        if TypeId::of::<S>() == TypeId::of::<F4Poly128>() {
-            let vals = unsafe {
-                core::slice::from_raw_parts(values.as_ptr().cast::<F4Poly128>(), values.len())
-            };
-            return unsafe { dot_pair_128_avx512(a, b, vals) };
-        }
-        unsafe { dot_pair_narrow_avx512(a, b, values) }
-    }
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
-    )))]
-    {
-        let mut s0 = F::ZERO;
-        let mut s1 = F::ZERO;
-        for ((&wa, &wb), &v) in a.iter().zip(b).zip(values) {
-            let ve = v.embed();
-            s0 += wa * ve;
-            s1 += wb * ve;
-        }
-        (s0, s1)
-    }
-}
-
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -237,95 +201,6 @@ unsafe fn dot_narrow_avx512<S: EmbedInto<F4Poly128>>(
         sum
     } else {
         unsafe { acc.reduce_horizontal() }
-    }
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
-#[inline]
-unsafe fn dot_pair_128_avx512(
-    a: &[F4Poly128],
-    b: &[F4Poly128],
-    values: &[F4Poly128],
-) -> (F4Poly128, F4Poly128) {
-    use crate::field::simd::avx512::{Acc128x4, load_128x4, prep_sum_128x4};
-    let (ac, at) = a.as_chunks::<4>();
-    let (bc, bt) = b.as_chunks::<4>();
-    let (vc, vt) = values.as_chunks::<4>();
-    unsafe {
-        let mut acc_a = Acc128x4::zero();
-        let mut acc_b = Acc128x4::zero();
-        for ((av, bv), vv) in ac.iter().zip(bc).zip(vc) {
-            let v = load_128x4(vv.as_ptr());
-            let v_sum = prep_sum_128x4(v);
-            acc_a.mac_prepped(load_128x4(av.as_ptr()), v, v_sum);
-            acc_b.mac_prepped(load_128x4(bv.as_ptr()), v, v_sum);
-        }
-        let mut sa = acc_a.reduce_horizontal();
-        let mut sb = acc_b.reduce_horizontal();
-        for ((&wa, &wb), &v) in at.iter().zip(bt).zip(vt) {
-            sa += wa * v;
-            sb += wb * v;
-        }
-        (sa, sb)
-    }
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
-#[inline]
-unsafe fn dot_pair_narrow_avx512<S: EmbedInto<F4Poly128>>(
-    a: &[F4Poly128],
-    b: &[F4Poly128],
-    values: &[S],
-) -> (F4Poly128, F4Poly128) {
-    use crate::field::simd::avx512::{Acc128x4, load_128x4, prep_sum_128x4};
-    let mut acc_a = unsafe { Acc128x4::zero() };
-    let mut acc_b = unsafe { Acc128x4::zero() };
-    let mut buf = [F4Poly128::ZERO; 64];
-    let (ac, at) = a.as_chunks::<64>();
-    let (bc, bt) = b.as_chunks::<64>();
-    let (vc, vt) = values.as_chunks::<64>();
-    for ((a_blk, b_blk), v_blk) in ac.iter().zip(bc).zip(vc) {
-        S::embed_slice(v_blk, &mut buf);
-        unsafe {
-            for i in 0..16 {
-                let off = i * 4;
-                let v = load_128x4(buf.as_ptr().add(off));
-                let v_sum = prep_sum_128x4(v);
-                acc_a.mac_prepped(load_128x4(a_blk.as_ptr().add(off)), v, v_sum);
-                acc_b.mac_prepped(load_128x4(b_blk.as_ptr().add(off)), v, v_sum);
-            }
-        }
-    }
-    let rem = vt.len();
-    if rem > 0 {
-        S::embed_slice(vt, &mut buf[..rem]);
-        let full = rem / 4;
-        unsafe {
-            for i in 0..full {
-                let off = i * 4;
-                let v = load_128x4(buf.as_ptr().add(off));
-                let v_sum = prep_sum_128x4(v);
-                acc_a.mac_prepped(load_128x4(at.as_ptr().add(off)), v, v_sum);
-                acc_b.mac_prepped(load_128x4(bt.as_ptr().add(off)), v, v_sum);
-            }
-        }
-        let mut sa = unsafe { acc_a.reduce_horizontal() };
-        let mut sb = unsafe { acc_b.reduce_horizontal() };
-        for i in (full * 4)..rem {
-            sa += at[i] * buf[i];
-            sb += bt[i] * buf[i];
-        }
-        (sa, sb)
-    } else {
-        unsafe { (acc_a.reduce_horizontal(), acc_b.reduce_horizontal()) }
     }
 }
 
@@ -463,26 +338,6 @@ pub(crate) fn fold_row<S: EmbedInto<F>>(matrix: &[S], weights: &[F]) -> Vec<F> {
         .with_min_len(32)
         .map(|column| dot(weights, column))
         .collect()
-}
-
-/// Apply two row combinations `(rho, chi)` in one pass over the witness (used by Brakedown Eval).
-pub(crate) fn fold_rows<S: EmbedInto<F>>(matrix: &[S], rho: &[F], chi: &[F]) -> [Vec<F>; 2] {
-    let height = rho.len();
-    assert_eq!(chi.len(), height);
-    assert_eq!(matrix.len() % height, 0);
-    let width = matrix.len() / height;
-    let mut v = F::zero_vec(width);
-    let mut p = F::zero_vec(width);
-    v.par_iter_mut()
-        .zip(p.par_iter_mut())
-        .zip(matrix.par_chunks_exact(height))
-        .with_min_len(16)
-        .for_each(|((v_dst, p_dst), column)| {
-            let (rv, pv) = dot_pair(rho, chi, column);
-            *v_dst = rv;
-            *p_dst = pv;
-        });
-    [v, p]
 }
 
 /// Evaluate each message row at `col_point` using **2D Split-Eq** (`eq_hi ⊗ eq_lo`) and
@@ -665,17 +520,6 @@ pub(crate) fn evaluate_rows_at_point<S: EmbedInto<F>>(
         )
 }
 
-/// Evaluate a column-interleaved multilinear witness at `(row_point, col_point)`.
-pub(crate) fn evaluate<S: EmbedInto<F>>(matrix: &[S], row: &[F], column: &[F]) -> F {
-    assert_eq!(matrix.len(), row.len() * column.len());
-    matrix
-        .par_chunks_exact(row.len())
-        .zip(column.par_iter())
-        .with_min_len(16)
-        .map(|(values, &weight)| weight * dot(row, values))
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,13 +566,11 @@ mod tests {
         let col_pt: Vec<F> = (0..log_cols).map(|_| F::random(&mut rng)).collect();
         let row_w = eq_table(&row_pt);
         let col_w = eq_table(&col_pt);
-        let rev_row_w: Vec<F> = row_w.iter().copied().rev().collect();
 
         fn check_all<S: EmbedInto<F>>(
             witness: &[S],
             height: usize,
             row_w: &[F],
-            rev_row_w: &[F],
             col_pt: &[F],
             col_w: &[F],
         ) {
@@ -737,9 +579,6 @@ mod tests {
                 .map(|col| col.iter().zip(row_w).map(|(&x, &r)| x.embed() * r).sum())
                 .collect();
             assert_eq!(fold_row(witness, row_w), expected_fold);
-            let [f0, f1] = fold_rows(witness, row_w, rev_row_w);
-            assert_eq!(f0, expected_fold);
-            assert_eq!(f1, fold_row(witness, rev_row_w));
 
             let row_evals = evaluate_rows_at_point(witness, height, col_pt);
             let mut expected_rows = vec![F::ZERO; height];
@@ -749,13 +588,12 @@ mod tests {
                 }
             }
             assert_eq!(row_evals, expected_rows);
-            assert_eq!(dot(row_w, &row_evals), evaluate(witness, row_w, col_w));
             assert_eq!(dot(col_w, &expected_fold), dot(row_w, &row_evals));
         }
 
-        check_all(&witness16, height, &row_w, &rev_row_w, &col_pt, &col_w);
-        check_all(&witness32, height, &row_w, &rev_row_w, &col_pt, &col_w);
-        check_all(&witness64, height, &row_w, &rev_row_w, &col_pt, &col_w);
-        check_all(&witness128, height, &row_w, &rev_row_w, &col_pt, &col_w);
+        check_all(&witness16, height, &row_w, &col_pt, &col_w);
+        check_all(&witness32, height, &row_w, &col_pt, &col_w);
+        check_all(&witness64, height, &row_w, &col_pt, &col_w);
+        check_all(&witness128, height, &row_w, &col_pt, &col_w);
     }
 }

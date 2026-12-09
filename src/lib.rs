@@ -2,7 +2,6 @@
 
 mod alloc_util;
 mod blake3_simd;
-mod brakedown;
 mod cantor_ntt;
 mod commit;
 pub mod field;
@@ -17,7 +16,6 @@ mod sumcheck;
 mod tensor_kernel;
 mod transcript;
 
-pub use brakedown::{BrakedownProof, BrakedownQaPcs};
 pub use commit::CommitmentData;
 pub use field::F4Poly128 as ChallengeField;
 pub use field::{BinaryField, EmbedInto, F4Poly16, F4Poly32, F4Poly64, F4Poly128};

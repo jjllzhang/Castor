@@ -1,6 +1,5 @@
 //! Quasar opening by switching to one committed spectrum and a cubic sumcheck.
 
-use core::marker::PhantomData;
 use std::time::Instant;
 
 use rand::Rng;
@@ -18,31 +17,30 @@ use crate::{
     FriProof, MainOpening, PcsParams, ProofSizeBreakdown, Transcript, VerifyTimings,
 };
 
-pub struct QuasarQaPcs<E = F, M = E> {
-    code: Code<E, M>,
-    backend: FriBackend<M>,
-    spectra: Vec<M>,
+pub struct QuasarQaPcs {
+    code: Code,
+    backend: FriBackend<F>,
+    spectra: Vec<F>,
 }
 
 /// Public Quasar verification key. It retains the code identifier and static FRI root.
 #[derive(Clone, Copy)]
-pub struct QuasarVerifier<E = F, M = E> {
+pub struct QuasarVerifier {
     column: ColumnVerifier,
-    fri: FriVerifier<M>,
-    field: PhantomData<E>,
+    fri: FriVerifier<F>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct QuasarProof<E = F, M = E, W = E> {
+pub struct QuasarProof<W = F> {
     pub row_evaluations: Vec<F>,
     pub spectrum_root: Digest,
-    pub columns: MainOpening<W, E>,
+    pub columns: MainOpening<W, F>,
     pub sumcheck: Vec<CubicMessage>,
     pub endpoints: Vec<F>,
-    pub fri: FriProof<M>,
+    pub fri: FriProof<F>,
 }
 
-impl<E: BinaryField, M: BinaryField, W: BinaryField> QuasarProof<E, M, W> {
+impl<W: BinaryField> QuasarProof<W> {
     pub fn size(&self) -> ProofSizeBreakdown {
         ProofSizeBreakdown {
             row_evaluations: 16 * self.row_evaluations.len(),
@@ -52,7 +50,6 @@ impl<E: BinaryField, M: BinaryField, W: BinaryField> QuasarProof<E, M, W> {
             cubic_sumcheck: 48 * self.sumcheck.len(),
             endpoint_claims: 16 * self.endpoints.len(),
             fri_opening: self.fri.size_bytes(),
-            ..ProofSizeBreakdown::default()
         }
     }
 
@@ -70,11 +67,7 @@ impl<E: BinaryField, M: BinaryField, W: BinaryField> QuasarProof<E, M, W> {
     }
 }
 
-impl<E, M> QuasarQaPcs<E, M>
-where
-    E: EmbedInto<F>,
-    M: EmbedInto<E> + EmbedInto<F>,
-{
+impl QuasarQaPcs {
     pub fn setup(
         params: PcsParams,
         fri: FriConfig,
@@ -86,7 +79,7 @@ where
     pub fn from_spectra(
         params: PcsParams,
         fri: FriConfig,
-        spectra: Vec<M>,
+        spectra: Vec<F>,
     ) -> Result<Self, CastorError> {
         let code = Code::new(params, spectra.clone())?;
         let backend = FriBackend::setup(fri, params.log_cols(), &spectra)?;
@@ -101,38 +94,30 @@ where
         self.backend.verifier.root
     }
 
-    pub fn verifier(&self) -> QuasarVerifier<E, M> {
+    pub fn verifier(&self) -> QuasarVerifier {
         QuasarVerifier {
             column: self.code.verifier,
             fri: self.backend.verifier,
-            field: PhantomData,
         }
     }
 
-    pub fn commit<W: EmbedInto<E>>(
+    pub fn commit<W: EmbedInto<F>>(
         &self,
         witness: Vec<W>,
-    ) -> Result<(Digest, CommitmentData<W, E>), CastorError> {
+    ) -> Result<(Digest, CommitmentData<W>), CastorError> {
         self.code.commit(witness)
     }
 
-    pub fn commit_full(
-        &self,
-        witness: Vec<E>,
-    ) -> Result<(Digest, CommitmentData<E, E>), CastorError> {
+    pub fn commit_full(&self, witness: Vec<F>) -> Result<(Digest, CommitmentData<F>), CastorError> {
         self.code.commit_full(witness)
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "The opening carries its claim and timings."
-    )]
     pub fn eval<W: EmbedInto<F>>(
         &self,
-        data: &CommitmentData<W, E>,
+        data: &CommitmentData<W>,
         point: &[F],
         transcript: &mut Transcript,
-    ) -> Result<(F, QuasarProof<E, M, W>, EvalTimings), CastorError> {
+    ) -> Result<(F, QuasarProof<W>, EvalTimings), CastorError> {
         self.code.check_input(data, point)?;
         let params = self.code.verifier.params;
         let (row_point, col_point) = point.split_at(params.log_rows());
@@ -216,20 +201,20 @@ where
         root: &Digest,
         point: &[F],
         y: F,
-        proof: &QuasarProof<E, M, W>,
+        proof: &QuasarProof<W>,
         transcript: &mut Transcript,
     ) -> Result<VerifyTimings, CastorError> {
         self.verifier().verify(root, point, y, proof, transcript)
     }
 }
 
-impl<E: EmbedInto<F>, M: EmbedInto<F>> QuasarVerifier<E, M> {
+impl QuasarVerifier {
     pub fn verify<W: EmbedInto<F>>(
         &self,
         root: &Digest,
         point: &[F],
         y: F,
-        proof: &QuasarProof<E, M, W>,
+        proof: &QuasarProof<W>,
         transcript: &mut Transcript,
     ) -> Result<VerifyTimings, CastorError> {
         use CastorError::InvalidProof;
@@ -301,7 +286,6 @@ impl<E: EmbedInto<F>, M: EmbedInto<F>> QuasarVerifier<E, M> {
             main_authentication,
             selector_lookup,
             fri_verification,
-            ..VerifyTimings::default()
         })
     }
 
@@ -314,7 +298,7 @@ impl<E: EmbedInto<F>, M: EmbedInto<F>> QuasarVerifier<E, M> {
         transcript: &mut Transcript,
     ) -> Vec<F> {
         self.column
-            .begin::<W, E>(transcript, b"quasar/v2", root, point, y);
+            .begin::<W>(transcript, b"quasar/v2", root, point, y);
         self.fri.bind_parameters(transcript);
         transcript.absorb_fields(b"row-evaluations", rows);
         transcript.fields(b"rho", rows.len())
@@ -330,8 +314,8 @@ impl<E: EmbedInto<F>, M: EmbedInto<F>> QuasarVerifier<E, M> {
     }
 }
 
-fn column_challenge<W: BinaryField, E: BinaryField>(
-    columns: &MainOpening<W, E>,
+fn column_challenge<W: BinaryField>(
+    columns: &MainOpening<W, F>,
     transcript: &mut Transcript,
 ) -> F {
     transcript.absorb_main_columns(columns);
@@ -351,11 +335,9 @@ mod tests {
     use crate::field::{F4Poly16, F4Poly32, F4Poly64};
     use crate::poly::eq_index;
 
-    fn assert_opening<E, M, W>(pcs: &QuasarQaPcs<E, M>, witness: Vec<W>)
+    fn assert_opening<W>(pcs: &QuasarQaPcs, witness: Vec<W>)
     where
-        E: EmbedInto<F>,
-        M: EmbedInto<E> + EmbedInto<F>,
-        W: EmbedInto<E> + EmbedInto<F>,
+        W: EmbedInto<F>,
     {
         let params = pcs.code.verifier.params;
         let z: Vec<_> = (0..params.ell() as u128)
@@ -373,8 +355,8 @@ mod tests {
         assert_eq!(y, expected);
         assert_eq!(
             proof.size().opened_main_columns,
-            params.num_queries() * params.rows() * E::NUM_BYTES
-                - proof.columns.systematic.len() * (E::NUM_BYTES - W::NUM_BYTES)
+            params.num_queries() * params.rows() * F::NUM_BYTES
+                - proof.columns.systematic.len() * (F::NUM_BYTES - W::NUM_BYTES)
         );
         assert_eq!(proof.size().total_bytes(), proof.to_bytes().len());
         pcs.verify(&root, &z, y, &proof, &mut transcript()).unwrap();
@@ -383,7 +365,7 @@ mod tests {
             .unwrap();
         let (promoted_y, promoted_proof, _) = pcs.eval(&promoted, &z, &mut transcript()).unwrap();
         assert_eq!(promoted_y, y);
-        if W::NUM_BYTES == E::NUM_BYTES {
+        if W::NUM_BYTES == F::NUM_BYTES {
             assert_eq!(promoted_root, root);
             assert_eq!(promoted_proof.to_bytes(), proof.to_bytes());
         } else {
@@ -392,7 +374,7 @@ mod tests {
         pcs.verify(&promoted_root, &z, y, &promoted_proof, &mut transcript())
             .unwrap();
 
-        let rejected = |changed: &QuasarProof<E, M, W>| {
+        let rejected = |changed: &QuasarProof<W>| {
             pcs.verify(&root, &z, y, changed, &mut transcript())
                 .is_err()
         };
@@ -407,7 +389,7 @@ mod tests {
         changed.spectrum_root[0] ^= 1;
         assert!(rejected(&changed));
         let mut changed = proof.clone();
-        changed.columns.parity[0] += E::ONE;
+        changed.columns.parity[0] += F::ONE;
         assert!(rejected(&changed));
         let mut changed = proof.clone();
         changed.columns.cap[0][0] ^= 1;
@@ -459,15 +441,15 @@ mod tests {
         changed.fri.sumcheck[0][1] += F::ONE;
         assert!(rejected(&changed));
         let mut changed = proof;
-        changed.fri.parameter_packets.values[0] += M::ONE;
+        changed.fri.parameter_packets.values[0] += F::ONE;
         assert!(rejected(&changed));
     }
 
     #[test]
-    fn full_multiplier_complete_and_mixed_witness_matches() {
+    fn mixed_witness_widths_verify_and_match_promoted() {
         let params = PcsParams::new(10, 3, 1, 34, 2).unwrap();
         let mut rng = StdRng::seed_from_u64(239);
-        let pcs = QuasarQaPcs::<F>::setup(
+        let pcs = QuasarQaPcs::setup(
             params,
             FriConfig {
                 queries: 19,
@@ -482,25 +464,16 @@ mod tests {
                 .map(|i| F4Poly32::from_repr(57 * i + 3))
                 .collect(),
         );
-    }
-
-    #[test]
-    fn narrow_multiplier_complete_and_uses_narrow_main_commitment() {
-        let params = PcsParams::new(10, 3, 2, 29, 2).unwrap();
-        let mut rng = StdRng::seed_from_u64(207);
-        let pcs = QuasarQaPcs::<F4Poly64>::setup(
-            params,
-            FriConfig {
-                queries: 19,
-                ..FriConfig::default()
-            },
-            &mut rng,
-        )
-        .unwrap();
         assert_opening(
             &pcs,
             (0..1024u16)
                 .map(|i| F4Poly16::from_repr(45 * i + 3))
+                .collect(),
+        );
+        assert_opening(
+            &pcs,
+            (0..1024u64)
+                .map(|i| F4Poly64::from_repr(97 * i + 5))
                 .collect(),
         );
     }
@@ -510,7 +483,7 @@ mod tests {
         // Exercises the flat L2-tiled natural-order commit path (`rows = 32, cols = 16384`, `m = 19`).
         let params = PcsParams::new(19, 5, 2, 48, 2).unwrap();
         let mut rng = StdRng::seed_from_u64(777);
-        let pcs = QuasarQaPcs::<F>::setup(
+        let pcs = QuasarQaPcs::setup(
             params,
             FriConfig {
                 queries: 19,

@@ -49,7 +49,7 @@ fn butterfly_u_scalar<T: BinaryField>(x: &mut T, y: &mut T) {
 mod avx512_qa {
     use core::arch::x86_64::*;
 
-    #[cfg(target_feature = "vpclmulqdq")]
+    #[cfg(all(test, target_feature = "vpclmulqdq"))]
     use crate::field::simd::avx512::mul_128x4;
     use crate::field::simd::avx512_soa::{
         Soa512, aos_to_soa_32, aos_to_soa_64, aos_to_soa_128, butterfly_t_radix4_soa,
@@ -788,7 +788,7 @@ mod avx512_qa {
     }
 
     /// Elementwise product `dst[i] = src[i] * mult[i]` for `F4Poly128` using 4-wide `VPCLMULQDQ`.
-    #[cfg(target_feature = "vpclmulqdq")]
+    #[cfg(all(test, target_feature = "vpclmulqdq"))]
     #[inline]
     pub(crate) unsafe fn mul_slice_128(
         src: &[F4Poly128],
@@ -1046,6 +1046,7 @@ where
     }
 
     /// Encode a single row of length `cols` in `E` into `inv_rate * cols` elements (systematic + parity).
+    #[cfg(test)]
     pub(crate) fn encode_row(&self, row: &[E]) -> Vec<E> {
         let cols = self.cols();
         let inv_rate = self.inv_rate();
@@ -1541,6 +1542,7 @@ fn rayon_threads() -> usize {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn mul_slice_elementwise<E: BinaryField>(src: &[E], mult: &[E], dst: &mut [E]) {
     #[cfg(all(
