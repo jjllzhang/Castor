@@ -1,8 +1,8 @@
 use std::{hint::black_box, time::Duration};
 
 use castor::{
-    BinaryField, BrakedownQaPcs, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64,
-    FriConfig, PcsParams, ProximityBoundMode, ProximityBudget, QuasarQaPcs, Transcript,
+    BinaryField, CastorPcs, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64,
+    JohnsonRadiusMode, PcsParams, ProximityBudget, RsBeepConfig, Transcript,
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use rand::{SeedableRng, rngs::StdRng};
@@ -16,71 +16,41 @@ fn fixture<W: BinaryField>(m: usize) -> (Vec<W>, Vec<F>) {
     (witness, point)
 }
 
-fn params(m: usize, r: usize, c: usize) -> PcsParams {
-    let budget = ProximityBudget::derive(
-        m - r,
-        c,
-        128,
-        ProximityBoundMode::UniqueDecodingCA,
-        103,
-        None,
+fn configs(m: usize, r: usize, c: usize) -> (PcsParams, RsBeepConfig) {
+    let log_cols = m - r;
+    let log_inv_rate = c.ilog2() as usize;
+    let budget =
+        ProximityBudget::derive(r, log_cols, c, JohnsonRadiusMode::Endpoint, 100, None).unwrap();
+    let params = PcsParams::new(
+        m,
+        r,
+        log_inv_rate,
+        budget.queries(),
+        budget.outer_tags(),
+        0,
     )
     .unwrap();
-    PcsParams::new(m, r, c.ilog2() as usize, budget.queries, 0).unwrap()
+    let mut inner = RsBeepConfig::default();
+    inner.queries = inner.derive_queries(log_cols, log_inv_rate, 100).unwrap();
+    (params, inner)
 }
 
 fn transcript() -> Transcript {
     Transcript::new(b"castor/criterion")
 }
 
-fn brakedown(criterion: &mut Criterion, m: usize, c: usize) {
-    let (witness, point) = fixture::<F4Poly32>(m);
-    let pcs = BrakedownQaPcs::<F>::setup(params(m, m / 2, c), &mut StdRng::seed_from_u64(SEED ^ 1))
-        .unwrap();
-    let (root, data) = pcs.commit(witness.clone()).unwrap();
-    let value = pcs.evaluate(&data, &point).unwrap();
-    let (proof, _) = pcs.eval(&data, &point, value, &mut transcript()).unwrap();
-    pcs.verify(&root, &point, value, &proof, &mut transcript())
-        .unwrap();
-    let mut group = criterion.benchmark_group(format!("brakedown/m{m}/c{c}/f4poly32"));
-    group.throughput(Throughput::Elements(1 << m));
-    group.bench_function("commit", |b| {
-        b.iter_batched(
-            || witness.clone(),
-            |table| black_box(pcs.commit(table).unwrap()),
-            BatchSize::LargeInput,
-        )
-    });
-    group.bench_function("eval", |b| {
-        b.iter(|| black_box(pcs.eval(&data, &point, value, &mut transcript()).unwrap()))
-    });
-    group.bench_function("verify", |b| {
-        b.iter(|| {
-            black_box(
-                pcs.verify(&root, &point, value, &proof, &mut transcript())
-                    .unwrap(),
-            )
-        })
-    });
-    group.finish();
-}
-
-fn quasar<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
+fn bench_castor<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
     let (witness, point) = fixture::<W>(m);
-    let pcs = QuasarQaPcs::<F>::setup(
-        params(m, 5, c),
-        FriConfig::default(),
-        &mut StdRng::seed_from_u64(SEED ^ 1),
-    )
-    .unwrap();
-    let (root, data) = pcs.commit::<W>(witness.clone()).unwrap();
+    let (params, inner) = configs(m, 5, c);
+    let pcs = CastorPcs::setup(params, inner, &mut StdRng::seed_from_u64(SEED ^ 1)).unwrap();
+    let (commitment, data) = pcs.commit::<W>(witness.clone()).unwrap();
     let (value, proof, _) = pcs.eval::<W>(&data, &point, &mut transcript()).unwrap();
     let verifier = pcs.verifier();
     verifier
-        .verify(&root, &point, value, &proof, &mut transcript())
+        .verify(&commitment, &point, value, &proof, &mut transcript())
         .unwrap();
     let mut group =
-        criterion.benchmark_group(format!("quasar/m{m}/c{c}/f4poly{}", W::NUM_BYTES * 8));
+        criterion.benchmark_group(format!("castor/m{m}/c{c}/f4poly{}", W::NUM_BYTES * 8));
     group.throughput(Throughput::Elements(1 << m));
     group.bench_function("commit", |b| {
         b.iter_batched(
@@ -96,7 +66,7 @@ fn quasar<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
         b.iter(|| {
             black_box(
                 verifier
-                    .verify(&root, &point, value, &proof, &mut transcript())
+                    .verify(&commitment, &point, value, &proof, &mut transcript())
                     .unwrap(),
             )
         })
@@ -107,13 +77,12 @@ fn quasar<W: EmbedInto<F>>(criterion: &mut Criterion, m: usize, c: usize) {
 fn pcs_comparison(criterion: &mut Criterion) {
     for m in [16, 20] {
         for c in [2, 4] {
-            brakedown(criterion, m, c);
-            quasar::<F4Poly32>(criterion, m, c);
+            bench_castor::<F4Poly32>(criterion, m, c);
         }
     }
-    quasar::<F4Poly16>(criterion, 20, 2);
-    quasar::<F4Poly64>(criterion, 20, 2);
-    quasar::<F>(criterion, 20, 2);
+    bench_castor::<F4Poly16>(criterion, 20, 2);
+    bench_castor::<F4Poly64>(criterion, 20, 2);
+    bench_castor::<F>(criterion, 20, 2);
 }
 
 criterion_group! {

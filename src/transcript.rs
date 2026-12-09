@@ -15,7 +15,7 @@ impl Transcript {
         let mut transcript = Self {
             state: blake3::Hasher::new(),
         };
-        transcript.absorb(b"castor/transcript/v2", label);
+        transcript.absorb(b"castor/transcript/v3", label);
         transcript
     }
 
@@ -36,6 +36,15 @@ impl Transcript {
         self.frame(b"opened-columns", columns.values_bytes());
         update_fields(&mut self.state, &columns.systematic);
         update_fields(&mut self.state, &columns.parity);
+    }
+
+    pub(crate) fn absorb_opening_values<T: BinaryField>(
+        &mut self,
+        label: &[u8],
+        opening: &crate::MultiOpening<T>,
+    ) {
+        self.frame(label, opening.values_bytes());
+        update_fields(&mut self.state, &opening.values);
     }
 
     fn frame(&mut self, label: &[u8], len: usize) {
@@ -137,7 +146,7 @@ mod tests {
 
     #[test]
     fn framing_and_sampling_are_reproducible() {
-        let mut a = Transcript::new(b"brakedown");
+        let mut a = Transcript::new(b"castor-test");
         let mut b = a.clone();
         a.absorb(b"commitment", b"test");
         b.absorb(b"commitment", b"test");

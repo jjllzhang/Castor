@@ -38,6 +38,93 @@ pub(crate) fn inverse_factors(output: &[F]) -> Vec<[F; 2]> {
         .collect()
 }
 
+/// Add `∑_p weights[p] * D̃(points[p], ·)` into `h0` (length `1 << log_cols`) in a single
+/// L1-tiled parallel pass using AVX-512 deferred reduction.
+pub(crate) fn add_scaled_inverse_kernels(h0: &mut [F], points: &[&[F]], weights: &[F]) {
+    assert_eq!(points.len(), weights.len());
+    if points.is_empty() {
+        return;
+    }
+    let n = h0.len();
+    assert!(n.is_power_of_two());
+    let log_cols = n.ilog2() as usize;
+    for p in points {
+        assert_eq!(p.len(), log_cols);
+    }
+
+    // Split into L1-resident inner tensor (up to 9 bits = 512 elems = 8 KiB per point) and outer tensor.
+    let inner_bits = log_cols.min(9);
+    let inner_len = 1usize << inner_bits;
+    let num_tiles = n / inner_len;
+
+    let inner_tables: Vec<Vec<F>> = points
+        .iter()
+        .map(|p| crate::poly::tensor_product(&inverse_factors(&p[..inner_bits])))
+        .collect();
+    let outer_tables: Vec<Vec<F>> = points
+        .iter()
+        .zip(weights)
+        .map(|(p, &w)| {
+            let mut t = crate::poly::tensor_product(&inverse_factors(&p[inner_bits..]));
+            for v in &mut t {
+                *v *= w;
+            }
+            t
+        })
+        .collect();
+
+    let process_tile = |(tile_id, dst): (usize, &mut [F])| {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        if inner_len >= 4 {
+            use crate::field::simd::avx512::{
+                Acc128x4, broadcast_128x4, load_128x4, prep_sum_128x4, store_128x4,
+            };
+            use core::arch::x86_64::_mm512_xor_si512;
+            let prepped: Vec<_> = outer_tables
+                .iter()
+                .map(|o| unsafe {
+                    let b = broadcast_128x4(o[tile_id]);
+                    (b, prep_sum_128x4(b))
+                })
+                .collect();
+            let mut i = 0;
+            while i < inner_len {
+                unsafe {
+                    let mut acc = Acc128x4::zero();
+                    for (inner, &(b, s)) in inner_tables.iter().zip(&prepped) {
+                        acc.mac_prepped(load_128x4(inner.as_ptr().add(i)), b, s);
+                    }
+                    let cur = load_128x4(dst.as_ptr().add(i));
+                    store_128x4(dst.as_mut_ptr().add(i), _mm512_xor_si512(cur, acc.reduce()));
+                }
+                i += 4;
+            }
+            return;
+        }
+
+        for (inner, outer) in inner_tables.iter().zip(&outer_tables) {
+            let scale = outer[tile_id];
+            for (d, &v) in dst.iter_mut().zip(inner) {
+                *d += scale * v;
+            }
+        }
+    };
+
+    if num_tiles >= 8 {
+        h0.par_chunks_exact_mut(inner_len)
+            .enumerate()
+            .for_each(process_tile);
+    } else {
+        h0.chunks_exact_mut(inner_len)
+            .enumerate()
+            .for_each(process_tile);
+    }
+}
+
 /// Build the `blocks` transposed selector tables of length `1 << log_cols` in parallel.
 ///
 /// Exploits the commutativity of the tensor product `T = ⊗_k [ω², 1; ω, 1]` by evaluating the
@@ -470,6 +557,44 @@ mod tests {
                 let eq = eq_table(&point);
                 for b in 0..blocks {
                     assert_eq!(dot(&eq, &tables[b]), evaluations[b]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_scaled_inverse_kernels_matches_direct() {
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(0x9876);
+        for log_cols in [3usize, 11] {
+            let n = 1usize << log_cols;
+            let pts: Vec<Vec<F>> = (0..7)
+                .map(|_| (0..log_cols).map(|_| F::random(&mut rng)).collect())
+                .collect();
+            let pt_refs: Vec<&[F]> = pts.iter().map(Vec::as_slice).collect();
+            let weights: Vec<F> = (0..pts.len()).map(|_| F::random(&mut rng)).collect();
+            let base: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
+
+            let mut fast = base.clone();
+            add_scaled_inverse_kernels(&mut fast, &pt_refs, &weights);
+
+            let eval_pt: Vec<F> = (0..log_cols).map(|_| F::random(&mut rng)).collect();
+            let eq = eq_table(&eval_pt);
+            let mut expected = dot(&eq, &base);
+            for (p, &w) in pt_refs.iter().zip(&weights) {
+                expected += w * inverse_kernel(p, &eval_pt);
+            }
+            assert_eq!(dot(&eq, &fast), expected);
+            if log_cols == 3 {
+                for (i, &val) in fast.iter().enumerate() {
+                    let b = binary_point(log_cols, i);
+                    let direct = base[i]
+                        + pt_refs
+                            .iter()
+                            .zip(&weights)
+                            .map(|(p, &w)| w * inverse_kernel(p, &b))
+                            .sum::<F>();
+                    assert_eq!(val, direct);
                 }
             }
         }

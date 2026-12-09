@@ -1,7 +1,7 @@
 //! 16-way AVX-512 Keyed BLAKE3 compression for Merkle leaves (<= 1024 B) and 64-byte nodes.
 //!
 //! Matches `blake3::Hasher::new_keyed(&key)` bit-for-bit on every input length.
-//! For large leaves (> 1024 B, e.g. Brakedown columns), delegates directly to `blake3::Hasher::new_keyed`
+//! For large leaves (> 1024 B), delegates directly to `blake3::Hasher::new_keyed`
 //! on the contiguous raw byte slice, which activates `blake3`'s own internal 16-way AVX-512 chunk tree.
 
 pub type Digest = [u8; 32];
