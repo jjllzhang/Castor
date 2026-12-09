@@ -24,17 +24,17 @@ cargo bench --locked --bench pcs_comparison
 - The inner opening encodes the folded spectrum and static public multipliers over Cantor-basis additive RS domains (default rate $1/8$, with separate dynamic and static Merkle trees at the first stage). Each stage performs binary folding steps with half-table evaluation tags and quadratic sumcheck, transitions across stages with independent column-query and batching rounds, and terminates by checking the short plaintext message directly against local RS re-encoding.
 - `ProximityBudget` and `CastorSecurityBudget` derive query and tag counts under round-by-round soundness at the integer Johnson radius over $\mathbb{F}_{2^{128}}$. The distance bound assumes independently uniform multipliers and rejects parameters that miss the requested budget. These numerical bounds pertain to the interactive model; Fiat–Shamir knowledge soundness requires a separate analysis. Benchmark seeds exist for repeatability.
 
-Both outer and inner openings use sorted, distinct column queries and shared Merkle multiproofs, with optional tree caps authenticated under the corresponding root. Proof byte totals equal `CastorProof::to_bytes().len()`. Mixed-width commitments bind the witness width in the transcript.
+Both outer and inner openings use sorted, distinct column queries and shared Merkle multiproofs, with optional tree caps authenticated under the corresponding root. Opening bytes equal `CastorProof::to_bytes().len()`, and commitment bytes equal `CastorCommitment::to_bytes().len()` (Merkle root plus $B_0$). Mixed-width commitments bind the witness width in the transcript.
 
 ## Benchmark
 
-Measured with native release builds (`--m 24 --r 5 --threads 8 --warmup 1 --iters 3`, seed `20261119`, default automatic outer distance, `endpoint` Johnson radius, `rbr-bits = 100`, 4-stage rate-$1/8$ inner RS opening with $q = 67$ and terminal message length `128`) on an AMD EPYC 9754 host (8 worker threads), reporting medians of three verified iterations.
+Measured with native release builds (`--m 24 --r 5 --threads 8 --warmup 1 --iters 3`, seed `20261119`, default automatic outer distance, `endpoint` Johnson radius, `rbr-bits = 100`, 4-stage rate-$1/8$ inner RS opening with `67` inner queries per stage and terminal message length `128`) on an AMD EPYC 9754 host (8 worker threads), reporting medians of three verified iterations.
 
-Input generation and cloning are outside `Commit`. `Commit` includes outer QA encoding, Merkle tree construction, and commit-phase $B_0$ row tags. `Opening KiB` is the length of `CastorProof::to_bytes()`; `Single-opening KiB` additionally counts $B_0$ ($m \cdot u \cdot 16$ B, paid once per commitment).
+Input generation and cloning are outside `Commit`. `Commit` includes outer QA encoding, Merkle tree construction, and commit-phase $B_0$ row tags. `Proof KiB` is the full proof size including the commitment (`opening + B_0 + root`).
 
-| Witness bits | QA inverse rate | $(s, u, q)$ | Commit ms | Eval ms | Verify ms | Opening KiB | Single-opening KiB |
-|---:|---:|---|---:|---:|---:|---:|---:|
-| 32 | 2 | `(243, 33, 67)` | 106.22 | 90.86 | 1.84 | 288.80 | 305.30 |
-| 32 | 4 | `(111, 33, 67)` | 174.75 | 173.28 | 1.45 | 244.67 | 261.17 |
-| 128 | 2 | `(243, 33, 67)` | 133.23 | 105.09 | 1.92 | 344.48 | 360.98 |
-| 128 | 4 | `(111, 33, 67)` | 212.70 | 172.00 | 0.88 | 256.08 | 272.58 |
+| Witness bits | QA inverse rate | Outer queries | Row tags | Inner queries | Commit ms | Eval ms | Verify ms | Proof KiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 2 | 243 | 33 | 67 | 106.22 | 90.86 | 1.84 | 305.33 |
+| 32 | 4 | 111 | 33 | 67 | 174.75 | 173.28 | 1.45 | 261.20 |
+| 128 | 2 | 243 | 33 | 67 | 133.23 | 105.09 | 1.92 | 361.02 |
+| 128 | 4 | 111 | 33 | 67 | 212.70 | 172.00 | 0.88 | 272.61 |

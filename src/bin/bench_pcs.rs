@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use castor::{
     BinaryField, CastorCommitment, CastorPcs, CastorSecurityBudget, ChallengeField as F,
-    CommitTimings, EmbedInto, EvalTimings, F4Poly16, F4Poly32, F4Poly64, JohnsonRadiusMode,
+    CommitTimings, Digest, EmbedInto, EvalTimings, F4Poly16, F4Poly32, F4Poly64, JohnsonRadiusMode,
     PcsParams, ProofSizeBreakdown, ProximityBudget, RsBeepConfig, Transcript, VerifyTimings,
 };
 use clap::{Parser, ValueEnum};
@@ -146,7 +146,7 @@ fn print_config(
         args.witness_bits
     );
     println!(
-        "  outer  mode={:?} delta={:.5} ({delta_src}) d={} e={} L_out={} s={} u={} cap_log={}",
+        "  outer  mode={:?} delta={:.5} ({delta_src}) d={} e={} L_out={} outer_queries={} row_tags={} cap_log={}",
         args.radius_mode,
         budget.outer.distance,
         budget.outer.abs_distance,
@@ -157,7 +157,7 @@ fn print_config(
         params.cap_log(),
     );
     println!(
-        "  RS-BEEP  stages={} blowup=2^{} interleave=2^{} u_in={} u_step={} q={} final_len={} cap_log={}",
+        "  RS-BEEP  stages={} blowup=2^{} interleave=2^{} prelocks={} step_tags={} inner_queries={} final_len={} cap_log={}",
         budget.inner.stages.len(),
         inner.log_blowup,
         inner.log_interleave,
@@ -180,7 +180,7 @@ fn print_config(
     );
     if args.queries.is_some() || args.outer_tags.is_some() || args.rs_queries.is_some() {
         println!(
-            "  overrides active (derived outer s={} u={})",
+            "  overrides active (derived outer_queries={} row_tags={})",
             budget.outer.queries, budget.outer.outer_tags
         );
     }
@@ -191,9 +191,12 @@ fn ms(t: Duration) -> f64 {
 }
 
 fn print_size(commitment: &CastorCommitment, size: ProofSizeBreakdown) {
+    let root_bytes = size_of::<Digest>();
     let tag_bytes = commitment.tags_bytes();
-    let opening_bytes = size.total_bytes();
+    let proof_bytes = size.total_bytes() + commitment.size_bytes();
     for (label, bytes) in [
+        ("Outer commitment root", root_bytes),
+        ("Outer row tags (B_0)", tag_bytes),
         ("Row evaluations", size.row_evaluations),
         ("Spectrum commitment", size.spectrum_root),
         ("Inner pre-locks", size.inner_prelocks),
@@ -202,9 +205,7 @@ fn print_size(commitment: &CastorCommitment, size: ProofSizeBreakdown) {
         ("Cubic sumcheck", size.cubic_sumcheck),
         ("Endpoint claims", size.endpoint_claims),
         ("RS-BEEP opening", size.inner_opening),
-        ("Opening proof total", opening_bytes),
-        ("Commit outer tags (B_0)", tag_bytes),
-        ("Single-opening total", opening_bytes + tag_bytes),
+        ("Proof total", proof_bytes),
     ]
     .into_iter()
     .filter(|&(_, bytes)| bytes > 0)
@@ -229,15 +230,15 @@ fn report(
 ) {
     let [commit, open, check] = total;
     let [values, bytes] = input;
+    let proof_bytes = size.total_bytes() + commitment.size_bytes();
     println!(
-        "sample={iteration} commit_ms={:.3} open_ms={:.3} verify_ms={:.3} input_MElem_s={:.3} input_MB_s={:.3} opening_bytes={} single_total_bytes={}",
+        "sample={iteration} commit_ms={:.3} open_ms={:.3} verify_ms={:.3} input_MElem_s={:.3} input_MB_s={:.3} proof_bytes={}",
         ms(commit),
         ms(open),
         ms(check),
         (values as f64 / 1e6) / commit.as_secs_f64(),
         (bytes as f64 / 1e6) / commit.as_secs_f64(),
-        size.total_bytes(),
-        size.total_bytes() + commitment.tags_bytes(),
+        proof_bytes,
     );
     println!(
         "  Commit ms  encode_merkle={:.3} outer_tags={:.3}",
