@@ -1045,6 +1045,11 @@ where
         1usize << self.log_inv_rate
     }
 
+    #[inline]
+    pub(crate) fn spectra(&self) -> &[M] {
+        &self.spectra
+    }
+
     /// Encode a single row of length `cols` in `E` into `inv_rate * cols` elements (systematic + parity).
     #[cfg(test)]
     pub(crate) fn encode_row(&self, row: &[E]) -> Vec<E> {

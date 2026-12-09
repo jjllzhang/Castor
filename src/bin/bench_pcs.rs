@@ -99,8 +99,8 @@ fn build_config(
         args.m,
         args.r,
         log_inv_rate,
-        args.queries.unwrap_or(outer.queries),
-        args.outer_tags.unwrap_or(outer.outer_tags),
+        args.queries.unwrap_or(outer.queries()),
+        args.outer_tags.unwrap_or(outer.outer_tags()),
         args.main_cap_log,
     )?;
     let mut inner = RsBeepConfig {
@@ -148,10 +148,10 @@ fn print_config(
     println!(
         "  outer  mode={:?} delta={:.5} ({delta_src}) d={} e={} L_out={} outer_queries={} row_tags={} cap_log={}",
         args.radius_mode,
-        budget.outer.distance,
-        budget.outer.abs_distance,
-        budget.outer.radius,
-        budget.outer.list_bound,
+        budget.outer.distance(),
+        budget.outer.abs_distance(),
+        budget.outer.radius(),
+        budget.outer.list_bound(),
         params.num_queries(),
         params.num_outer_tags(),
         params.cap_log(),
@@ -181,7 +181,8 @@ fn print_config(
     if args.queries.is_some() || args.outer_tags.is_some() || args.rs_queries.is_some() {
         println!(
             "  overrides active (derived outer_queries={} row_tags={})",
-            budget.outer.queries, budget.outer.outer_tags
+            budget.outer.queries(),
+            budget.outer.outer_tags()
         );
     }
 }

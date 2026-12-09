@@ -35,6 +35,6 @@ Input generation and cloning are outside `Commit`. `Commit` includes outer QA en
 | Witness bits | QA inverse rate | Outer queries | Row tags | Inner queries | Commit ms | Eval ms | Verify ms | Proof KiB |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 32 | 2 | 243 | 33 | 67 | 106.22 | 90.86 | 1.84 | 305.33 |
-| 32 | 4 | 111 | 33 | 67 | 174.75 | 173.28 | 1.45 | 261.20 |
+| 32 | 4 | 111 | 34 | 67 | 175.87 | 175.52 | 1.67 | 261.73 |
 | 128 | 2 | 243 | 33 | 67 | 133.23 | 105.09 | 1.92 | 361.02 |
-| 128 | 4 | 111 | 33 | 67 | 212.70 | 172.00 | 0.88 | 272.61 |
+| 128 | 4 | 111 | 34 | 67 | 215.83 | 183.36 | 1.67 | 271.20 |

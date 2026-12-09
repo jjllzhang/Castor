@@ -17,8 +17,8 @@ use crate::cantor_ntt::{encode, eval_point_for_index, transpose_encode_sparse};
 use crate::field::BinaryField;
 use crate::merkle::{MerkleTree, verify, write_fields};
 use crate::params::{
-    beep_balanced_rbr_bits, johnson_list_bound, johnson_max_radius, min_with_replacement_queries,
-    with_replacement_error_bits, without_replacement_error_bits,
+    beep_balanced_rbr_bits, johnson_list_bound, johnson_max_radius,
+    min_without_replacement_queries, with_replacement_error_bits, without_replacement_error_bits,
 };
 use crate::poly::{
     dot, eq_table, eval_halves_and_quad_step, eval_mle_points, fold_high_bit_into,
@@ -35,7 +35,7 @@ pub struct RsBeepConfig {
     pub log_interleave: usize,
     /// Maximum log length of the plaintext terminal message (default `7`, i.e., `<= 128` elements).
     pub max_final_log_size: usize,
-    /// Number of pre-lock points per stage `u_in` (default `2`).
+    /// Number of pre-lock points per stage `u_in` (default `2`; zero requires `L = 1` at every stage).
     pub prelock_points: usize,
     /// Number of half-table evaluation tag points per binary fold step `u_step` (default `5`).
     pub step_tags: usize,
@@ -72,7 +72,11 @@ pub(crate) struct RsBeepStageSpec {
     pub(crate) log_row_msg: usize,
     /// Log codeword length `log_row_msg + log_blowup`.
     pub(crate) log_codeword_len: usize,
-    /// Clamped number of column queries on this stage (`<= 1 << log_codeword_len`).
+    /// Integer Johnson radius at the design distance `n-k`.
+    pub(crate) radius: usize,
+    /// Johnson list bound at `radius`, using the true RS distance `n-k+1`.
+    pub(crate) list_bound: usize,
+    /// Clamped number of distinct column queries on this stage (`<= 1 << log_codeword_len`).
     pub(crate) queries: usize,
 }
 
@@ -87,8 +91,12 @@ pub struct RsBeepStageBudget {
     pub queries: usize,
     pub prelock_round_bits: f64,
     pub fold_round_bits: f64,
+    /// Exact distinct-query sampling bound: `-log2(binom(n-e-1, q) / binom(n, q))`.
     pub sampling_round_bits: f64,
-    pub sampling_wor_round_bits: f64,
+    /// Comparison only: `-q * log2((n-e-1)/n)` for independent draws with replacement.
+    /// This is not the protocol's sampler and is not used in either RBR budget.
+    pub sampling_independent_round_bits: f64,
+    /// Conservative distinct-query bound assuming only `e` (rather than `e+1`) mismatches.
     pub sampling_cons_round_bits: f64,
     pub batch_round_bits: f64,
     pub stage_rbr_bits: f64,
@@ -99,12 +107,14 @@ pub struct RsBeepStageBudget {
 pub struct RsBeepBudget {
     pub stages: Vec<RsBeepStageBudget>,
     pub final_msg_len: usize,
+    /// Weakest round across all stages, using distinct queries and `e+1` mismatches.
     pub rbr_bits: f64,
+    /// Same minimum, using the conservative distinct-query bound with `e` mismatches.
     pub rbr_cons_bits: f64,
 }
 
 impl RsBeepConfig {
-    pub(crate) fn check(self, log_cols: usize, log_inv_rate: usize) -> Result<(), CastorError> {
+    fn check_geometry(self, log_cols: usize, log_inv_rate: usize) -> Result<(), CastorError> {
         use CastorError::InvalidParameters;
         if log_cols < 2
             || !matches!(log_inv_rate, 1 | 2)
@@ -120,6 +130,19 @@ impl RsBeepConfig {
                 "invalid RS-BEEP geometry, blowup, or query count",
             ));
         }
+        // The static Stage 0 table packs all encoded parameter vectors. The longest
+        // point batch sampled by the transcript uses the initial joint message dimension.
+        let max_fields = isize::MAX as usize / size_of::<F>();
+        let encoded_len = 1usize << (log_cols + self.log_blowup);
+        let joint_vars = log_cols + log_inv_rate;
+        if encoded_len > max_fields / ((1usize << log_inv_rate) - 1)
+            || self.prelock_points > max_fields / joint_vars
+            || self.step_tags > max_fields / (joint_vars - 1)
+        {
+            return Err(InvalidParameters(
+                "RS-BEEP table or point batch is too large",
+            ));
+        }
         Ok(())
     }
 
@@ -129,8 +152,9 @@ impl RsBeepConfig {
         log_cols: usize,
         log_inv_rate: usize,
     ) -> Result<Vec<RsBeepStageSpec>, CastorError> {
-        self.check(log_cols, log_inv_rate)?;
+        self.check_geometry(log_cols, log_inv_rate)?;
         let mut stages = Vec::new();
+        let mut terms = 1 + self.prelock_points as u128;
         let mut cur_vec_log = log_cols;
         let mut is_first = true;
         loop {
@@ -140,25 +164,50 @@ impl RsBeepConfig {
             let log_total_msg = log_row_msg + fold_bits;
             let log_codeword_len = log_row_msg + self.log_blowup;
             let n = 1usize << log_codeword_len;
+            if n > isize::MAX as usize / (2 * size_of::<Digest>()) {
+                return Err(CastorError::InvalidParameters(
+                    "RS-BEEP Merkle tree is too large",
+                ));
+            }
+            let d_design = n - (1usize << log_row_msg);
+            let radius = johnson_max_radius(n, d_design);
+            let list_bound = johnson_list_bound(n, d_design + 1, radius)?;
+            if self.prelock_points == 0 && list_bound > 1 {
+                return Err(CastorError::InvalidParameters(
+                    "RS-BEEP requires a prelock for stages with list bound greater than one",
+                ));
+            }
+            let queries = self.queries.min(n);
+            terms += fold_bits as u128 * self.step_tags as u128;
             stages.push(RsBeepStageSpec {
                 log_total_msg,
                 step_interleave,
                 fold_bits,
                 log_row_msg,
                 log_codeword_len,
-                queries: self.queries.min(n),
+                radius,
+                list_bound,
+                queries,
             });
             cur_vec_log = log_row_msg;
             is_first = false;
             if cur_vec_log <= self.max_final_log_size || cur_vec_log <= 1 {
                 break;
             }
+            // Each switch appends the new prelocks and the old queried columns to the verifier's terms.
+            terms += self.prelock_points as u128 + queries as u128;
+        }
+        if terms > (isize::MAX as usize / size_of::<RankOneConstraint>()) as u128 {
+            return Err(CastorError::InvalidParameters(
+                "too many RS-BEEP verifier terms",
+            ));
         }
         Ok(stages)
     }
 
-    /// Derive the smallest unified per-stage query count satisfying `((n - e - 1) / n)^q <= 2^-rbr_bits`
-    /// across all stages at the design-distance integer Johnson endpoint.
+    /// Derive the smallest unified count of distinct queries satisfying
+    /// `binom(n-e-1, q) / binom(n, q) <= 2^-rbr_bits` across all stages, with `q` clamped
+    /// to each stage's `n` and `e` at its design-distance integer Johnson endpoint.
     pub fn derive_queries(
         self,
         log_cols: usize,
@@ -174,10 +223,11 @@ impl RsBeepConfig {
         let mut required = 1usize;
         for spec in plan {
             let n = 1usize << spec.log_codeword_len;
-            let k_row = 1usize << spec.log_row_msg;
-            let d_design = n - k_row;
-            let e = johnson_max_radius(n, d_design);
-            required = required.max(min_with_replacement_queries(n, e, rbr_bits as f64));
+            required = required.max(min_without_replacement_queries(
+                n,
+                spec.radius,
+                rbr_bits as f64,
+            ));
         }
         Ok(required)
     }
@@ -190,18 +240,6 @@ impl RsBeepConfig {
     ) -> Result<RsBeepBudget, CastorError> {
         let plan = self.stage_plan(log_cols, log_inv_rate)?;
         let inv_f = (-128.0_f64).exp2();
-        let mut list_bounds = Vec::with_capacity(plan.len());
-        let mut radii = Vec::with_capacity(plan.len());
-        for &spec in &plan {
-            let n = 1usize << spec.log_codeword_len;
-            let k_row = 1usize << spec.log_row_msg;
-            let d_design = n - k_row;
-            let d_true = d_design + 1;
-            let e = johnson_max_radius(n, d_design);
-            let l = johnson_list_bound(n, d_true, e)?;
-            radii.push(e);
-            list_bounds.push(l);
-        }
 
         let mut stages = Vec::with_capacity(plan.len());
         let mut rbr_bits = f64::INFINITY;
@@ -211,13 +249,11 @@ impl RsBeepConfig {
             let n = 1usize << spec.log_codeword_len;
             let k_row = 1usize << spec.log_row_msg;
             let d_true = n - k_row + 1;
-            let e = radii[idx];
-            let l = list_bounds[idx];
+            let e = spec.radius;
+            let l = spec.list_bound;
 
             let prelock_round_bits = if l <= 1 {
                 f64::INFINITY
-            } else if self.prelock_points == 0 {
-                0.0
             } else {
                 let lf = l as f64;
                 let log2_err = (0.5 * lf * (lf - 1.0)).log2()
@@ -245,12 +281,13 @@ impl RsBeepConfig {
                 fold_round_bits = fold_round_bits.min(step_bits).min(eta_bits);
             }
 
-            let sampling_round_bits = with_replacement_error_bits(n, e + 1, spec.queries);
-            let sampling_wor_round_bits = without_replacement_error_bits(n, e + 1, spec.queries);
-            let sampling_cons_round_bits = with_replacement_error_bits(n, e, spec.queries);
+            let sampling_round_bits = without_replacement_error_bits(n, e + 1, spec.queries);
+            let sampling_independent_round_bits =
+                with_replacement_error_bits(n, e + 1, spec.queries);
+            let sampling_cons_round_bits = without_replacement_error_bits(n, e, spec.queries);
 
-            let batch_round_bits = if let Some(&l_next) = list_bounds.get(idx + 1) {
-                (128.0 - (l_next as f64).log2()).max(0.0)
+            let batch_round_bits = if let Some(next) = plan.get(idx + 1) {
+                (128.0 - (next.list_bound as f64).log2()).max(0.0)
             } else {
                 f64::INFINITY
             };
@@ -279,7 +316,7 @@ impl RsBeepConfig {
                 prelock_round_bits,
                 fold_round_bits,
                 sampling_round_bits,
-                sampling_wor_round_bits,
+                sampling_independent_round_bits,
                 sampling_cons_round_bits,
                 batch_round_bits,
                 stage_rbr_bits,
@@ -449,6 +486,7 @@ impl InterleavedRsTable {
                     }
                 }
             });
+        drop(codewords); // The transposed columns are all the tree needs.
         // SAFETY: Every column slot in `packed_uninit` was initialized above.
         let packed = unsafe { assume_init_vec(packed_uninit) };
         let tree = MerkleTree::new(&packed, leaf_width);
@@ -808,7 +846,7 @@ impl RsBeepVerifier {
         }
 
         // Initial rank-1 linear constraints exported from the outer reduction: gamma_0 * U_beta + sum gamma_t * eq(xi_t).
-        let mut terms = Vec::with_capacity(1 + prelock_points.len() + 256);
+        let mut terms = Vec::with_capacity(1 + prelock_points.len());
         terms.push(RankOneConstraint::from_beta_point(
             gammas[0],
             r,
@@ -1117,14 +1155,80 @@ mod tests {
                     ),
                     (ln, lm, fb, exp_e, exp_l, 67)
                 );
-                assert!(stage.sampling_round_bits >= 100.49);
-                assert!(stage.sampling_wor_round_bits >= 100.50);
-                assert!(stage.sampling_cons_round_bits >= 100.24);
+                let n = 1usize << ln;
+                let q = stage.queries;
+                let hypergeom_bits = |w| {
+                    -(0..q)
+                        .map(|i| (n - w - i) as f64 / (n - i) as f64)
+                        .product::<f64>()
+                        .log2()
+                };
+                let independent_bits = -(q as f64) * ((n - exp_e - 1) as f64 / n as f64).log2();
+                assert!((stage.sampling_round_bits - hypergeom_bits(exp_e + 1)).abs() < 1e-10);
+                assert!((stage.sampling_cons_round_bits - hypergeom_bits(exp_e)).abs() < 1e-10);
+                assert!((stage.sampling_independent_round_bits - independent_bits).abs() < 1e-10);
                 assert!(stage.fold_round_bits >= 108.9);
             }
-            assert!((budget.rbr_bits - 100.50).abs() < 0.02);
-            assert!((budget.rbr_cons_bits - 100.24).abs() < 0.02);
+            assert!((budget.rbr_bits - 100.511543).abs() < 1e-6);
+            assert!((budget.rbr_cons_bits - 100.511022).abs() < 1e-6);
+            // For the last stage in isolation the finite-population correction saves 3 queries.
+            assert_eq!(cfg.derive_queries(10, log_inv_rate, 100).unwrap(), 64);
         }
+    }
+
+    #[test]
+    fn zero_prelocks_require_singleton_lists() {
+        let cfg = RsBeepConfig {
+            log_blowup: 1,
+            max_final_log_size: 1,
+            prelock_points: 0,
+            queries: 2,
+            ..RsBeepConfig::default()
+        };
+        // A singleton final stage cannot excuse the first stage's non-singleton list.
+        assert!(cfg.stage_plan(5, 1).is_err());
+        assert!(cfg.budget(5, 1).is_err());
+        assert!(RsBeepBackend::setup(cfg, 5, 1, &[F::ZERO; 32]).is_err());
+
+        // n=4, k=2, e=1, L=1: among six possible pairs, one misses both mismatches,
+        // three miss a single mismatch. With independent queries the former error is 1/4.
+        let budget = cfg.budget(2, 1).unwrap();
+        let stage = budget.stages[0];
+        assert_eq!((stage.radius, stage.list_bound), (1, 1));
+        assert_eq!(stage.prelock_round_bits, f64::INFINITY);
+        assert!((budget.rbr_bits - 6f64.log2()).abs() < 1e-12);
+        assert_eq!(budget.rbr_cons_bits, 1.0);
+        assert_eq!(stage.sampling_independent_round_bits, 2.0);
+        assert_eq!(cfg.derive_queries(2, 1, 100).unwrap(), 3);
+        run_roundtrip(2, 1, cfg, 1);
+    }
+
+    #[test]
+    fn rejects_unrepresentable_table_and_point_counts() {
+        let cfg = RsBeepConfig::default();
+        for bad in [
+            RsBeepConfig {
+                prelock_points: usize::MAX,
+                ..cfg
+            },
+            RsBeepConfig {
+                step_tags: usize::MAX,
+                ..cfg
+            },
+        ] {
+            assert!(bad.stage_plan(4, 1).is_err());
+            assert!(bad.budget(4, 1).is_err());
+        }
+        // Each encoded vector fits separately, but packing the three parameter vectors does not.
+        let log_cols = usize::BITS as usize - 6 - cfg.log_blowup;
+        assert!(cfg.stage_plan(log_cols, 2).is_err());
+        assert!(cfg.stage_plan(usize::MAX, 1).is_err());
+        // The individual tag batch fits, but the accumulated verifier constraints do not.
+        let bad = RsBeepConfig {
+            step_tags: isize::MAX as usize / size_of::<F>() / 3,
+            ..cfg
+        };
+        assert!(bad.stage_plan(3, 1).is_err());
     }
 
     fn run_roundtrip(log_cols: usize, log_inv_rate: usize, cfg: RsBeepConfig, exp_stages: usize) {

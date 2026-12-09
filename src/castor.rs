@@ -99,6 +99,11 @@ impl CastorSecurityBudget {
         outer: ProximityBudget,
         inner_cfg: RsBeepConfig,
     ) -> Result<Self, CastorError> {
+        if !outer.matches_geometry(params) {
+            return Err(CastorError::InvalidParameters(
+                "outer proximity budget geometry does not match PcsParams",
+            ));
+        }
         let inner = inner_cfg.budget(params.log_cols(), params.log_inv_rate())?;
         let n = params.encoded_cols();
         let m = params.rows();
@@ -109,11 +114,8 @@ impl CastorSecurityBudget {
         let u_in = inner_cfg.prelock_points;
         let l_in = inner.stages[0].list_bound;
 
-        let outer_tag_bits = if outer.list_bound <= 1 {
-            f64::INFINITY
-        } else {
-            beep_tag_round_bits(n, outer.abs_distance, outer.radius, m, mu2, u, outer.theta)?
-        };
+        let outer_tag_bits =
+            beep_tag_round_bits(n, outer.abs_distance, outer.radius, m, mu2, u, outer.theta)?;
         let projection_bits = outer.projection_round_bits;
         let inner_prelock_bits = inner.stages[0].prelock_round_bits;
         let outer_sampling_bits = without_replacement_error_bits(n, outer.radius + 1, s);
@@ -124,7 +126,7 @@ impl CastorSecurityBudget {
         } else {
             (128.0 - ((c - 1) as f64).log2()).max(0.0)
         };
-        let gamma_agg_bits = if u_in == 0 || l_in <= 1 {
+        let gamma_agg_bits = if u_in == 0 {
             f64::INFINITY
         } else {
             (128.0 - (l_in as f64).log2()).max(0.0)
@@ -165,7 +167,6 @@ impl CastorSecurityBudget {
 pub struct CastorPcs {
     code: Code,
     backend: RsBeepBackend,
-    spectra: Vec<F>,
 }
 
 /// Compact public verifier key for Castor PCS.
@@ -190,12 +191,8 @@ impl CastorPcs {
         spectra: Vec<F>,
     ) -> Result<Self, CastorError> {
         let backend = RsBeepBackend::setup(inner, params.log_cols(), params.log_inv_rate(), &spectra)?;
-        let code = Code::new(params, spectra.clone())?;
-        Ok(Self {
-            code,
-            backend,
-            spectra,
-        })
+        let code = Code::new(params, spectra)?;
+        Ok(Self { code, backend })
     }
 
     pub fn params(&self) -> PcsParams {
@@ -293,7 +290,8 @@ impl CastorPcs {
             let col_refs: Vec<&[F]> = xi_pts.iter().map(|p| &p[..mu2]).collect();
             let w_evals = eval_mle_points(&spectrum, &col_refs);
             let spec_evals: Vec<Vec<F>> = self
-                .spectra
+                .code
+                .spectra()
                 .chunks_exact(cols)
                 .map(|chunk| eval_mle_points(chunk, &col_refs))
                 .collect();
@@ -343,7 +341,7 @@ impl CastorPcs {
         let selectors_time = start.elapsed();
 
         let start = Instant::now();
-        let cubic = sumcheck::prove(&spectrum, selectors, &self.spectra, transcript);
+        let cubic = sumcheck::prove(&spectrum, selectors, self.code.spectra(), transcript);
         let sumcheck_time = start.elapsed();
 
         // Step 5: export constrained linear inner product instance into the RS-BEEP backend.
@@ -360,7 +358,7 @@ impl CastorPcs {
         let inner = self.backend.prove(
             &dyn_table,
             spectrum,
-            &self.spectra,
+            self.code.spectra(),
             &cubic.point,
             beta,
             &xi_pts,
@@ -617,7 +615,7 @@ mod tests {
     fn composite_rbr_budgets_at_m24() {
         for (rate, delta, exp_rbr, exp_cons) in [
             (2usize, 0.40, 100.24, 100.24),
-            (4usize, 0.70, 100.50, 100.24),
+            (4usize, 0.70, 100.51, 100.51),
         ] {
             let outer = ProximityBudget::derive(
                 5,
@@ -632,8 +630,8 @@ mod tests {
                 24,
                 5,
                 rate.ilog2() as usize,
-                outer.queries,
-                outer.outer_tags,
+                outer.queries(),
+                outer.outer_tags(),
                 0,
             )
             .unwrap();
@@ -641,16 +639,86 @@ mod tests {
                 CastorSecurityBudget::compute(params, outer, RsBeepConfig::default()).unwrap();
             assert!(budget.setup_bits > 130.98);
             assert!(
-                (budget.rbr_bits - exp_rbr).abs() < 0.02,
+                (budget.rbr_bits - exp_rbr).abs() < 0.01,
                 "rate={rate} rbr={} expected={exp_rbr}",
                 budget.rbr_bits
             );
             assert!(
-                (budget.rbr_cons_bits - exp_cons).abs() < 0.02,
+                (budget.rbr_cons_bits - exp_cons).abs() < 0.01,
                 "rate={rate} cons={} expected={exp_cons}",
                 budget.rbr_cons_bits
             );
         }
+    }
+
+    #[test]
+    fn budget_rejects_mismatched_outer_geometry() {
+        // Same encoded length n = 2^21, but (k = 2^19, c = 4) vs (k = 2^20, c = 2).
+        let outer =
+            ProximityBudget::derive(5, 19, 4, JohnsonRadiusMode::Endpoint, 100, Some(0.70))
+                .unwrap();
+        let wrong_rate = PcsParams::new(25, 5, 1, outer.queries(), outer.outer_tags(), 0).unwrap();
+        assert!(matches!(
+            CastorSecurityBudget::compute(wrong_rate, outer, RsBeepConfig::default()),
+            Err(CastorError::InvalidParameters(_))
+        ));
+
+        let wrong_rows = PcsParams::new(23, 4, 2, outer.queries(), outer.outer_tags(), 0).unwrap();
+        assert!(matches!(
+            CastorSecurityBudget::compute(wrong_rows, outer, RsBeepConfig::default()),
+            Err(CastorError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn singleton_list_budget_counts_seed_and_gamma_rounds() {
+        // Outer L_out = 1 (n=16, d=4, e=0) with u=0 must report 0 tag-round bits, not infinity.
+        let outer =
+            ProximityBudget::derive(1, 3, 2, JohnsonRadiusMode::Explicit(0), 100, Some(0.25))
+                .unwrap();
+        assert_eq!(outer.list_bound(), 1);
+        let params_zero_tags = PcsParams::new(4, 1, 1, outer.queries(), 0, 0).unwrap();
+        let inner_list = RsBeepConfig {
+            log_blowup: 2,
+            log_interleave: 1,
+            max_final_log_size: 2,
+            prelock_points: 1,
+            step_tags: 2,
+            queries: 4,
+            cap_log: 0,
+        };
+        let b_zero = CastorSecurityBudget::compute(params_zero_tags, outer, inner_list).unwrap();
+        assert_eq!(b_zero.outer_tag_bits, 0.0);
+        assert_eq!(b_zero.rbr_bits, 0.0);
+
+        // Inner L_in = 1 (log_cols=2, log_blowup=1 -> n=4, d_true=3, e=1, L=1):
+        // u_in > 0 still draws gammas (1/|F| = 128b), while u_in = 0 skips the round (infinity).
+        let outer_small =
+            ProximityBudget::derive(1, 2, 2, JohnsonRadiusMode::Explicit(0), 100, Some(0.125))
+                .unwrap();
+        let params_small =
+            PcsParams::new(3, 1, 1, outer_small.queries(), outer_small.outer_tags(), 0).unwrap();
+        let inner_with_prelock = RsBeepConfig {
+            log_blowup: 1,
+            log_interleave: 1,
+            max_final_log_size: 1,
+            prelock_points: 1,
+            step_tags: 2,
+            queries: 3,
+            cap_log: 0,
+        };
+        let b_with =
+            CastorSecurityBudget::compute(params_small, outer_small, inner_with_prelock).unwrap();
+        assert_eq!(b_with.inner.stages[0].list_bound, 1);
+        assert_eq!(b_with.gamma_agg_bits, 128.0);
+
+        let inner_no_prelock = RsBeepConfig {
+            prelock_points: 0,
+            ..inner_with_prelock
+        };
+        let b_without =
+            CastorSecurityBudget::compute(params_small, outer_small, inner_no_prelock).unwrap();
+        assert_eq!(b_without.gamma_agg_bits, f64::INFINITY);
     }
 
     #[test]
@@ -668,17 +736,33 @@ mod tests {
             roundtrip::<F4Poly64>(params, inner, 301 + log_inv_rate as u64);
             roundtrip::<F>(params, inner, 401 + log_inv_rate as u64);
         }
-        // Also exercise u_in = 0 (unique-decoding-style no prelock) and u = 0.
-        let no_prelock = RsBeepConfig {
+        // List-decoding RS-BEEP stages (L > 1) must reject prelock_points = 0.
+        let bad_no_prelock = RsBeepConfig {
             prelock_points: 0,
-            step_tags: 0,
             max_final_log_size: 3,
             queries: 6,
             cap_log: 0,
             ..RsBeepConfig::default()
         };
-        let params = PcsParams::new(9, 3, 1, 10, 0, 0).unwrap();
-        roundtrip::<F4Poly32>(params, no_prelock, 505);
+        let params_list = PcsParams::new(9, 3, 1, 10, 2, 0).unwrap();
+        assert!(matches!(
+            CastorPcs::setup(params_list, bad_no_prelock, &mut StdRng::seed_from_u64(505)),
+            Err(CastorError::InvalidParameters(_))
+        ));
+
+        // Genuine singleton-list inner stage (log_cols=2, log_blowup=1 -> n=4, d_true=3, e=1, L=1)
+        // allows prelock_points = 0 and roundtrips cleanly.
+        let unique_no_prelock = RsBeepConfig {
+            log_blowup: 1,
+            log_interleave: 1,
+            max_final_log_size: 1,
+            prelock_points: 0,
+            step_tags: 2,
+            queries: 3,
+            cap_log: 0,
+        };
+        let params_unique = PcsParams::new(4, 2, 1, 4, 2, 0).unwrap();
+        roundtrip::<F4Poly32>(params_unique, unique_no_prelock, 506);
     }
 
     #[test]

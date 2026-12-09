@@ -21,8 +21,15 @@ fn configs(m: usize, r: usize, c: usize) -> (PcsParams, RsBeepConfig) {
     let log_inv_rate = c.ilog2() as usize;
     let budget =
         ProximityBudget::derive(r, log_cols, c, JohnsonRadiusMode::Endpoint, 100, None).unwrap();
-    let params =
-        PcsParams::new(m, r, log_inv_rate, budget.queries, budget.outer_tags, 0).unwrap();
+    let params = PcsParams::new(
+        m,
+        r,
+        log_inv_rate,
+        budget.queries(),
+        budget.outer_tags(),
+        0,
+    )
+    .unwrap();
     let mut inner = RsBeepConfig::default();
     inner.queries = inner.derive_queries(log_cols, log_inv_rate, 100).unwrap();
     (params, inner)

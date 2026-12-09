@@ -32,6 +32,9 @@ pub struct PcsParams {
     cap_log: usize,
 }
 
+// The largest flat vector of 128-bit field elements addressable by Rust.
+const MAX_FIELD_ELEMENTS: usize = isize::MAX as usize / size_of::<crate::ChallengeField>();
+
 impl PcsParams {
     pub fn new(
         ell: usize,
@@ -43,14 +46,14 @@ impl PcsParams {
     ) -> Result<Self, CastorError> {
         use CastorError::InvalidParameters;
 
-        if log_rows + 2 > ell || !matches!(log_inv_rate, 1 | 2) {
+        if ell.saturating_sub(log_rows) < 2 || !matches!(log_inv_rate, 1 | 2) {
             return Err(InvalidParameters(
                 "at least two column bits and inverse rate 2 or 4 are required",
             ));
         }
         if ell
             .checked_add(log_inv_rate)
-            .is_none_or(|bits| bits >= usize::BITS as usize - 4)
+            .is_none_or(|bits| bits > MAX_FIELD_ELEMENTS.ilog2() as usize)
         {
             return Err(InvalidParameters("encoded matrix does not fit in a vector"));
         }
@@ -62,14 +65,29 @@ impl PcsParams {
         if cap_log > ell - log_rows + log_inv_rate {
             return Err(InvalidParameters("Merkle cap is wider than the tree"));
         }
-        Ok(Self {
+        let params = Self {
             ell,
             log_rows,
             log_inv_rate,
             num_queries,
             num_outer_tags,
             cap_log,
-        })
+        };
+        // The main tree stores two digests per encoded column in one flat arena.
+        if params.encoded_cols() > isize::MAX as usize / (2 * size_of::<crate::Digest>()) {
+            return Err(InvalidParameters("main Merkle tree is too large"));
+        }
+        if num_outer_tags > params.max_outer_tags() {
+            return Err(InvalidParameters(
+                "outer tag dimensions do not fit in a vector",
+            ));
+        }
+        Ok(params)
+    }
+
+    fn max_outer_tags(self) -> usize {
+        // Both the tag points (u * log_cols) and row evaluations (u * rows) are flat.
+        MAX_FIELD_ELEMENTS / self.log_cols().max(self.rows())
     }
 
     pub const fn ell(self) -> usize {
@@ -127,21 +145,67 @@ pub enum JohnsonRadiusMode {
 /// Pure round-by-round (RBR) outer code proximity budget over `F_{2^128}`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProximityBudget {
-    pub distance: f64,
-    pub abs_distance: usize,
-    pub radius: usize,
-    pub list_bound: usize,
-    pub outer_tags: usize,
-    pub queries: usize,
-    pub theta: f64,
-    pub tag_round_bits: f64,
-    pub projection_round_bits: f64,
-    pub sampling_round_bits: f64,
-    pub outer_rbr_bits: f64,
-    pub distance_failure_bits: f64,
+    log_rows: usize,
+    log_cols: usize,
+    inv_rate: usize,
+    pub(crate) distance: f64,
+    pub(crate) abs_distance: usize,
+    pub(crate) radius: usize,
+    pub(crate) list_bound: usize,
+    pub(crate) outer_tags: usize,
+    pub(crate) queries: usize,
+    pub(crate) theta: f64,
+    pub(crate) tag_round_bits: f64,
+    pub(crate) projection_round_bits: f64,
+    pub(crate) sampling_round_bits: f64,
+    pub(crate) outer_rbr_bits: f64,
+    pub(crate) distance_failure_bits: f64,
 }
 
 impl ProximityBudget {
+    pub const fn distance(self) -> f64 {
+        self.distance
+    }
+    pub const fn abs_distance(self) -> usize {
+        self.abs_distance
+    }
+    pub const fn radius(self) -> usize {
+        self.radius
+    }
+    pub const fn list_bound(self) -> usize {
+        self.list_bound
+    }
+    pub const fn outer_tags(self) -> usize {
+        self.outer_tags
+    }
+    pub const fn queries(self) -> usize {
+        self.queries
+    }
+    pub const fn theta(self) -> f64 {
+        self.theta
+    }
+    pub const fn tag_round_bits(self) -> f64 {
+        self.tag_round_bits
+    }
+    pub const fn projection_round_bits(self) -> f64 {
+        self.projection_round_bits
+    }
+    pub const fn sampling_round_bits(self) -> f64 {
+        self.sampling_round_bits
+    }
+    pub const fn outer_rbr_bits(self) -> f64 {
+        self.outer_rbr_bits
+    }
+    pub const fn distance_failure_bits(self) -> f64 {
+        self.distance_failure_bits
+    }
+
+    pub(crate) const fn matches_geometry(self, params: PcsParams) -> bool {
+        self.log_rows == params.log_rows()
+            && self.log_cols == params.log_cols()
+            && self.inv_rate == params.inv_rate()
+    }
+
     /// Derive outer QA code parameters under the pure RBR soundness criterion
     /// (`eps_setup <= 2^-rbr_bits`, `max_j eps_j <= 2^-rbr_bits`).
     ///
@@ -165,13 +229,13 @@ impl ProximityBudget {
                 "unsupported matrix size, inverse rate, or RBR target",
             ));
         }
-        let k = 1usize << log_cols;
-        let length = k
-            .checked_mul(inv_rate)
-            .ok_or(InvalidParameters("code length overflows usize"))?;
-        let rows = 1usize
-            .checked_shl(log_rows as u32)
-            .ok_or(InvalidParameters("row count overflows usize"))?;
+        let ell = log_rows
+            .checked_add(log_cols)
+            .ok_or(InvalidParameters("matrix dimension overflows usize"))?;
+        let geometry = PcsParams::new(ell, log_rows, inv_rate.ilog2() as usize, 1, 0, 0)?;
+        let k = geometry.cols();
+        let length = geometry.encoded_cols();
+        let rows = geometry.rows();
         let target = rbr_bits as f64;
 
         let (distance, abs_distance, distance_failure_bits) = if let Some(delta) = explicit_distance
@@ -185,13 +249,15 @@ impl ProximityBudget {
                     "QA distance bound misses the requested RBR budget",
                 ));
             }
-            let d0 = ((delta * length as f64).ceil() as usize).min(length - 1);
+            let d0 = (delta * length as f64).ceil() as usize;
+            if d0 >= length {
+                return Err(InvalidParameters(
+                    "QA distance must be below the code length",
+                ));
+            }
             (delta, d0, fail_bits)
         } else {
-            let d0 = qa_max_certified_distance(k, inv_rate, target)?;
-            let delta = d0 as f64 / length as f64;
-            let fail_bits = qa_distance_failure_bits(k, inv_rate, 128, delta)?;
-            (delta, d0, fail_bits)
+            qa_max_certified_distance_witness(k, inv_rate, target)?
         };
 
         let max_e = johnson_max_radius(length, abs_distance);
@@ -227,30 +293,37 @@ impl ProximityBudget {
         }
 
         // Commit-phase tag round: smallest u >= 1 with eps_lock + eps_seed(theta) <= 2^-rbr_bits.
-        let (outer_tags, tag_round_bits) = if list_bound <= 1 {
-            (0, f64::INFINITY)
-        } else {
-            let mut u = 1usize;
-            loop {
-                let bits =
-                    beep_tag_round_bits(length, abs_distance, radius, rows, log_cols, u, theta)?;
-                if bits >= target {
-                    break (u, bits);
-                }
-                u += 1;
-                if u > rows.saturating_mul(8).max(4096) {
-                    return Err(InvalidParameters(
-                        "outer tag count exceeds search bound for requested RBR target",
-                    ));
-                }
+        let tag_bits =
+            |u| beep_tag_round_bits(length, abs_distance, radius, rows, log_cols, u, theta);
+        let mut lo = 1;
+        let mut hi = rows
+            .saturating_mul(8)
+            .max(4096)
+            .min(geometry.max_outer_tags());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if tag_bits(mid)? >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
-        };
+        }
+        let outer_tags = lo;
+        let tag_round_bits = tag_bits(outer_tags)?;
+        if tag_round_bits < target {
+            return Err(InvalidParameters(
+                "outer tag count exceeds search bound for requested RBR target",
+            ));
+        }
 
         let outer_rbr_bits = tag_round_bits
             .min(projection_round_bits)
             .min(sampling_round_bits);
 
         Ok(Self {
+            log_rows,
+            log_cols,
+            inv_rate,
             distance,
             abs_distance,
             radius,
@@ -366,19 +439,26 @@ pub fn with_replacement_error_bits(length: usize, mismatches: usize, queries: us
     if mismatches >= length {
         return f64::INFINITY;
     }
-    let per_query = -((length - mismatches) as f64 / length as f64).log2();
+    let per_query = if mismatches < length / 2 {
+        // Keep small nonzero mismatch probabilities even when 1 - w/n rounds to one.
+        -(-(mismatches as f64 / length as f64)).ln_1p() / std::f64::consts::LN_2
+    } else {
+        -((length - mismatches) as f64 / length as f64).log2()
+    };
     (queries as f64 * per_query).max(0.0)
 }
 
 /// Smallest integer query count `q >= 1` satisfying `((n - e - 1) / n)^q <= 2^-target_bits`.
+/// Independent samples can repeat, so this count can exceed the code length. Returns
+/// `usize::MAX` if the count is unrepresentable.
 pub fn min_with_replacement_queries(length: usize, radius: usize, target_bits: f64) -> usize {
     let w = radius.saturating_add(1).min(length);
     if w >= length {
         return 1;
     }
-    let per_query = -((length - w) as f64 / length as f64).log2();
+    let per_query = with_replacement_error_bits(length, w, 1);
     let q = (target_bits / per_query).ceil() as usize;
-    q.max(1).min(length)
+    q.max(1)
 }
 
 /// Tag-round combined error `-log2(eps_lock + eps_seed(theta))` over `F_{2^128}`.
@@ -392,9 +472,6 @@ pub fn beep_tag_round_bits(
     theta: f64,
 ) -> Result<f64, CastorError> {
     let list_bound = johnson_list_bound(length, distance, radius)?;
-    if list_bound <= 1 {
-        return Ok(f64::INFINITY);
-    }
     if tags == 0 || rows == 0 || var_bits == 0 {
         return Ok(0.0);
     }
@@ -405,11 +482,12 @@ pub fn beep_tag_round_bits(
     }
     let l = list_bound as f64;
     let log2_ratio = (var_bits as f64).log2() - 128.0;
-    let log2_lock = (0.5 * l * (l - 1.0)).log2() + tags as f64 * log2_ratio;
     let log2_c = (rows as f64 + 1.0) * l.log2() + tags as f64 * log2_ratio;
     let mut log2_denom = (theta - beta_col).log2();
-    for i in 0..rows {
-        let sub = (128.0 * (i as f64 - rows as f64)).exp2();
+    // For j >= 9 the correction 2^(-128*j) underflows even in subnormal f64.
+    log2_denom += rows.saturating_sub(8) as f64 * theta.log2();
+    for j in 1..=rows.min(8) {
+        let sub = (-128.0 * j as f64).exp2();
         let diff = theta - sub;
         if diff <= 0.0 {
             return Ok(0.0);
@@ -417,6 +495,11 @@ pub fn beep_tag_round_bits(
         log2_denom += diff.log2();
     }
     let log2_seed = (log2_c - log2_denom).min(0.0);
+    if list_bound == 1 {
+        // There is no pair to lock, but the seed term is still present.
+        return Ok(-log2_seed);
+    }
+    let log2_lock = (0.5 * l * (l - 1.0)).log2() + tags as f64 * log2_ratio;
     let max_l = log2_lock.max(log2_seed);
     let min_l = log2_lock.min(log2_seed);
     let log2_sum = max_l + (min_l - max_l).exp2().ln_1p() / std::f64::consts::LN_2;
@@ -434,14 +517,7 @@ pub fn beep_balanced_rbr_bits(
     tags: usize,
     extra_round2_err: f64,
 ) -> Result<f64, CastorError> {
-    let list_bound = johnson_list_bound(length, distance, radius)?;
-    if list_bound <= 1 {
-        return Ok(if extra_round2_err > 0.0 {
-            -extra_round2_err.log2()
-        } else {
-            f64::INFINITY
-        });
-    }
+    johnson_list_bound(length, distance, radius)?;
     let inv_f = (-128.0_f64).exp2();
     let floor_theta = ((radius as f64 + 1.0) * inv_f).max(inv_f);
     let mut lo = floor_theta.log2() + 1e-6;
@@ -466,13 +542,36 @@ pub fn beep_balanced_rbr_bits(
     Ok(best)
 }
 
-/// Largest certified integer distance `d in 1..length` for `F_{2^128}` multipliers such that
-/// `qa_distance_failure_bits(k, inv_rate, 128, d / length) >= rbr_bits + 1e-6`.
+/// Largest integer distance `d in 1..length` certified by a relative distance `delta`
+/// with `ceil(delta * length) == d` and setup failure bits strictly above `rbr_bits`.
 pub fn qa_max_certified_distance(
     k: usize,
     inv_rate: usize,
     rbr_bits: f64,
 ) -> Result<usize, CastorError> {
+    Ok(qa_max_certified_distance_witness(k, inv_rate, rbr_bits)?.1)
+}
+
+// The least f64 strictly greater than a/b, for 0 <= a < b. A rounded division
+// followed by next_up would skip a possible witness when the division rounded up.
+fn open_lower_edge(a: usize, b: usize) -> f64 {
+    if a == 0 {
+        return 0.0_f64.next_up();
+    }
+    // Normalize the exact quotient so that its integer part is a 53-bit significand.
+    let mut shift = 52 + b.ilog2() - a.ilog2();
+    if ((a as u128) << shift) < ((b as u128) << 52) {
+        shift += 1;
+    }
+    let significand = (((a as u128) << shift) / b as u128) + 1;
+    significand as f64 * 2.0_f64.powi(-(shift as i32))
+}
+
+fn qa_max_certified_distance_witness(
+    k: usize,
+    inv_rate: usize,
+    rbr_bits: f64,
+) -> Result<(f64, usize, f64), CastorError> {
     use CastorError::InvalidParameters;
     if k == 0 || inv_rate < 2 || !(0.0 < rbr_bits && rbr_bits < 128.0) {
         return Err(InvalidParameters(
@@ -482,15 +581,21 @@ pub fn qa_max_certified_distance(
     let length = k
         .checked_mul(inv_rate)
         .ok_or(InvalidParameters("code length overflows usize"))?;
-    let target = rbr_bits + 1e-6;
     let mut lo = 1usize;
     let mut hi = length - 1;
     let mut best = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let delta = mid as f64 / length as f64;
-        if qa_distance_failure_bits(k, inv_rate, 128, delta)? >= target {
-            best = Some(mid);
+        // ceil(delta * n) >= mid iff delta > (mid - 1)/n. Setup failure
+        // increases with delta, so test the first representable point above that edge.
+        let delta = open_lower_edge(mid - 1, length);
+        let bits = if delta < 1.0 {
+            qa_distance_failure_bits(k, inv_rate, 128, delta)?
+        } else {
+            0.0
+        };
+        if bits > rbr_bits {
+            best = Some((delta, mid, bits));
             lo = mid + 1;
         } else if mid == 1 {
             break;
@@ -574,6 +679,7 @@ mod tests {
         ];
         for (rate, delta, mode, exp_e, exp_l, exp_s, exp_u, exp_bits) in cases {
             let b = ProximityBudget::derive(5, 19, rate, mode, 100, Some(delta)).unwrap();
+            assert_eq!(b.distance(), delta);
             assert_eq!(b.radius, exp_e, "radius mismatch rate={rate} mode={mode:?}");
             assert_eq!(b.list_bound, exp_l, "L mismatch rate={rate} mode={mode:?}");
             assert_eq!(b.queries, exp_s, "s mismatch rate={rate} mode={mode:?}");
@@ -589,10 +695,23 @@ mod tests {
 
     #[test]
     fn auto_derived_distance_beats_fixed_presets_and_meets_rbr_budget() {
-        for (rate, exp_s) in [(2, 243), (4, 111)] {
+        for (rate, exp_d, exp_s) in [(2, 455_899, 243), (4, 1_498_429, 111)] {
+            let k = 1 << 19;
+            let n = k * rate;
             let b = ProximityBudget::derive(5, 19, rate, JohnsonRadiusMode::Endpoint, 100, None)
                 .unwrap();
-            assert!(b.distance_failure_bits >= 100.0);
+            assert_eq!(qa_max_certified_distance(k, rate, 100.0).unwrap(), exp_d);
+            assert_eq!(b.abs_distance(), exp_d);
+            assert_eq!((b.distance() * n as f64).ceil() as usize, exp_d);
+            assert_eq!(
+                b.distance_failure_bits(),
+                qa_distance_failure_bits(k, rate, 128, b.distance()).unwrap()
+            );
+            assert!(b.distance_failure_bits() > 100.0);
+            // Even the lower edge of the next interval fails the bound.
+            assert!(
+                qa_distance_failure_bits(k, rate, 128, exp_d as f64 / n as f64).unwrap() < 100.0
+            );
             assert!(b.outer_rbr_bits >= 100.0);
             assert_eq!(b.queries, exp_s);
         }
@@ -612,6 +731,45 @@ mod tests {
                 assert!(b.outer_rbr_bits >= 100.0);
             }
         }
+    }
+
+    #[test]
+    fn qa_integer_witness_uses_a_strictly_open_lower_edge() {
+        // For non-power-of-two lengths, floating division can round either up or down.
+        assert_eq!(open_lower_edge(1, 10), 0.1);
+        assert_eq!(open_lower_edge(1, 3), (1.0_f64 / 3.0).next_up());
+        assert_eq!(open_lower_edge(1, 4), 0.25_f64.next_up());
+        assert_eq!(open_lower_edge(0, 8), 0.0_f64.next_up());
+    }
+
+    #[test]
+    fn singleton_list_still_pays_for_the_seed_and_fold_rounds() {
+        let b = ProximityBudget::derive(1, 3, 2, JohnsonRadiusMode::Explicit(0), 100, Some(0.25))
+            .unwrap();
+        assert_eq!(b.list_bound(), 1);
+        let tag_bits = |u| beep_tag_round_bits(16, 4, 0, 2, 3, u, b.theta()).unwrap();
+        assert_eq!(tag_bits(0), 0.0);
+        assert!(b.outer_tags() > 0);
+        assert!(tag_bits(b.outer_tags() - 1) < 100.0);
+        assert_eq!(b.tag_round_bits(), tag_bits(b.outer_tags()));
+        assert!(b.tag_round_bits().is_finite() && b.tag_round_bits() >= 100.0);
+        let extra = (-128.0_f64).exp2();
+        assert_eq!(
+            beep_balanced_rbr_bits(16, 4, 0, 2, 3, 0, extra).unwrap(),
+            0.0
+        );
+        let fold = beep_balanced_rbr_bits(16, 4, 0, 2, 3, 1, extra).unwrap();
+        assert!(fold > 0.0 && fold < 128.0);
+    }
+
+    #[test]
+    fn independent_queries_are_not_limited_to_distinct_columns() {
+        let q = min_with_replacement_queries(16, 10, 100.0);
+        assert_eq!(q, 60);
+        assert!(with_replacement_error_bits(16, 11, q - 1) < 100.0);
+        assert!(with_replacement_error_bits(16, 11, q) >= 100.0);
+        assert_eq!(min_without_replacement_queries(16, 10, 100.0), 6);
+        assert_eq!(without_replacement_error_bits(16, 11, 6), f64::INFINITY);
     }
 
     #[test]
@@ -656,6 +814,45 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn budget_is_bound_to_its_source_geometry() {
+        let b = ProximityBudget::derive(2, 3, 2, JohnsonRadiusMode::Endpoint, 100, None).unwrap();
+        assert!(b.matches_geometry(PcsParams::new(5, 2, 1, 1, 0, 0).unwrap()));
+        assert!(!b.matches_geometry(PcsParams::new(4, 1, 1, 1, 0, 0).unwrap()));
+        assert!(!b.matches_geometry(PcsParams::new(6, 2, 1, 1, 0, 0).unwrap()));
+        assert!(!b.matches_geometry(PcsParams::new(5, 2, 2, 1, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn rejects_overflowing_matrix_and_tag_dimensions() {
+        for (ell, log_rows) in [
+            (4, usize::MAX),
+            (usize::MAX, 0),
+            (usize::BITS as usize - 6, 0), // encoded matrix byte length
+            (usize::BITS as usize - 7, 0), // Merkle digest arena byte length
+        ] {
+            assert!(PcsParams::new(ell, log_rows, 1, 1, 0, 0).is_err());
+        }
+        for (ell, log_rows, tags) in [
+            (4, 2, usize::MAX),
+            (12, 10, MAX_FIELD_ELEMENTS / 1024 + 1),
+            (12, 0, MAX_FIELD_ELEMENTS / 12 + 1),
+        ] {
+            assert!(PcsParams::new(ell, log_rows, 1, 1, tags, 0).is_err());
+        }
+        let derive =
+            |r, c| ProximityBudget::derive(r, c, 2, JohnsonRadiusMode::Endpoint, 100, None);
+        assert!(derive(usize::MAX, 2).is_err());
+        assert!(derive(usize::BITS as usize, 2).is_err());
+        assert!(derive(0, usize::BITS as usize).is_err());
+        if let Some(wrapped_shift) = 1usize.checked_shl(32) {
+            assert!(derive(wrapped_shift, 2).is_err());
+        }
+        // The matrix alone is addressable, but the required row tags are not.
+        assert!(derive(usize::BITS as usize - 9, 2).is_err());
+        assert!(qa_max_certified_distance(usize::MAX, 2, 100.0).is_err());
     }
 
     #[test]

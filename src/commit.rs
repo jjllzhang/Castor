@@ -71,6 +71,10 @@ impl Code {
         })
     }
 
+    pub(crate) fn spectra(&self) -> &[F] {
+        self.rows.spectra()
+    }
+
     pub(crate) fn commit_with_timings<W: EmbedInto<F>>(
         &self,
         witness: Vec<W>,
