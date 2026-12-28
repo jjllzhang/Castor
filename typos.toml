@@ -1,5 +1,8 @@
 [default]
 
+[files]
+extend-exclude = ["results/"]
+
 [default.extend-words]
 binius = "binius"
 cantor = "cantor"
