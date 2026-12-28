@@ -1,4 +1,9 @@
 /target/
+/results/**/*.log
+/results/**/platform_info.txt
+/results/**/*_runs.csv
+/results/**/security_audit.json
+/results/*/security_audit.md
 outputs/
 *.pdf
 *_proof
