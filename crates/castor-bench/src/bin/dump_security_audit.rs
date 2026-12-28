@@ -7,8 +7,10 @@
 //! `SHA-256` and both Castor inner schedules (`balanced`, `fast`).
 
 use castor::InnerSchedulePreset;
-use castor_bench::common::{HashChoice, parse_usize_list};
-use castor_bench::pcs::{PcsBackendConfig, PcsScheme, PcsSecurityAudit, audit_pcs};
+use castor_bench::{
+    common::{HashChoice, parse_usize_list},
+    pcs::{PcsBackendConfig, PcsScheme, PcsSecurityAudit, audit_pcs},
+};
 use clap::Parser;
 use serde::Serialize;
 

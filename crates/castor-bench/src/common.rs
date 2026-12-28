@@ -1,8 +1,10 @@
 use std::process::{Command, Stdio};
 
 use binius_field::Ghash128b;
-use castor::InnerSchedulePreset;
-use castor::field::{BinaryField, Poly128};
+use castor::{
+    InnerSchedulePreset,
+    algebra::fields::{BinaryField, Poly128},
+};
 use clap::ValueEnum;
 use flock_field::F128;
 use flock_merkle::HashKind;
@@ -280,8 +282,9 @@ pub fn sibling_csv_path(summary_csv: &str, suffix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use binius_field::Field as BiniusField;
+
+    use super::*;
 
     #[test]
     fn poly128_matches_flock_f128_bit_for_bit() {
@@ -325,7 +328,10 @@ mod tests {
         assert_eq!(median_f64(&[30.0, 10.0, 12.0]), 12.0);
         assert_eq!(median_pair_indices(&[40.0, 10.0, 14.0, 12.0]), (3, 2));
         assert_eq!(median_f64(&[40.0, 10.0, 14.0, 12.0]), 13.0);
-        assert_eq!(sibling_csv_path("out/fig2.csv", "runs"), "out/fig2_runs.csv");
+        assert_eq!(
+            sibling_csv_path("out/fig2.csv", "runs"),
+            "out/fig2_runs.csv"
+        );
         assert_eq!(sibling_csv_path("out/fig2", "runs"), "out/fig2_runs.csv");
     }
 }

@@ -8,15 +8,17 @@
 //! 5. Castor QA code Algorithm 1 (`rho = 1/2`, `c = 2`)
 //! 6. Castor QA code Algorithm 1 (`rho = 1/4`, `c = 4`)
 
-use bolt_rs::binary_fields::BinaryElem8;
-use bolt_rs::expander::ExpanderMatrix;
-use castor::AlignedBuf;
-use castor::field::{BinaryField, Poly128};
-use castor::qa_encode::QaEncoder;
+use bolt_rs::{binary_fields::BinaryElem8, expander::ExpanderMatrix};
+use castor::{
+    AlignedBuf,
+    algebra::{
+        fields::{BinaryField, Poly128},
+        qa::QaEncoder,
+    },
+};
 use clap::ValueEnum;
 use flock_core::ntt::AdditiveNttF128;
-use rand::seq::SliceRandom;
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -110,7 +112,10 @@ pub fn build_encoder(
     cols: usize,
     seed: u64,
 ) -> Box<dyn MatrixCodeEncoder> {
-    assert!(cols.is_power_of_two() && cols >= 64, "cols must be a power of two >= 64");
+    assert!(
+        cols.is_power_of_two() && cols >= 64,
+        "cols must be a power of two >= 64"
+    );
     assert!(rows >= 1);
     match scheme {
         CodeScheme::AdditiveRs => Box::new(AdditiveRsEncoder::new(rows, cols)),
@@ -506,7 +511,10 @@ impl BoltMaxEncoder {
     pub const RIGHT_DEGREE: usize = 64;
 
     pub fn new(rows: usize, cols: usize, seed: u64) -> Self {
-        assert!(cols >= 64 && cols % 8 == 0, "Bolt-max requires cols >= 64 divisible by 8");
+        assert!(
+            cols >= 64 && cols % 8 == 0,
+            "Bolt-max requires cols >= 64 divisible by 8"
+        );
         let expander = ExpanderMatrix::<BinaryElem8>::new_with_seed(
             cols,
             Self::LEFT_DEGREE,
@@ -562,7 +570,10 @@ impl MatrixCodeEncoder for BoltMaxEncoder {
         let chunk_c = (num_c / (rayon::current_num_threads() * 4).max(1)).max(1);
         syndrome
             .par_chunks_mut(chunk_c * rows)
-            .zip(self.constraint_cols.par_chunks(chunk_c * Self::RIGHT_DEGREE))
+            .zip(
+                self.constraint_cols
+                    .par_chunks(chunk_c * Self::RIGHT_DEGREE),
+            )
             .for_each(|(syn_chunk, idx_chunk)| {
                 for (syn_col, indices) in syn_chunk
                     .chunks_exact_mut(rows)
@@ -834,7 +845,11 @@ mod tests {
             let (ea, eb, eab, eaa) = (ea.as_ref(), eb.as_ref(), eab.as_ref(), eaa.as_ref());
 
             assert!(!ea.is_empty());
-            assert!(ea.iter().any(|&v| v != Poly128::ZERO), "{:?} produced zero", scheme);
+            assert!(
+                ea.iter().any(|&v| v != Poly128::ZERO),
+                "{:?} produced zero",
+                scheme
+            );
             for i in 0..ea.len() {
                 assert_eq!(eab[i], ea[i] + eb[i], "additivity failed for {:?}", scheme);
                 assert_eq!(eaa[i], alpha * ea[i], "homogeneity failed for {:?}", scheme);

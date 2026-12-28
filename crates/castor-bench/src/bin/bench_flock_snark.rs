@@ -7,15 +7,17 @@
 
 use std::collections::BTreeMap;
 
-use castor_bench::common::{
-    HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices, parse_usize_list,
-    self_peak_rss_mib, sibling_csv_path, spawn_self_worker,
+use castor_bench::{
+    common::{
+        HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices,
+        parse_usize_list, self_peak_rss_mib, sibling_csv_path, spawn_self_worker,
+    },
+    flock_snark::{
+        FlockHashCircuit, HashBatchInputs, HashWorkload, measure_native_1t_samples,
+        prove_flock_snark, verify_flock_snark,
+    },
+    pcs::{PcsBackendConfig, PcsScheme, build_pcs},
 };
-use castor_bench::flock_snark::{
-    FlockHashCircuit, HashBatchInputs, HashWorkload, measure_native_1t_samples, prove_flock_snark,
-    verify_flock_snark,
-};
-use castor_bench::pcs::{PcsBackendConfig, PcsScheme, build_pcs};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
@@ -551,12 +553,7 @@ fn main() {
                         t1.total_bytes as f64 / 1024.0
                     );
                 } else {
-                    eprintln!(
-                        "  {:14} | {} ({})",
-                        scheme.id(),
-                        t1.status,
-                        t1.status_note
-                    );
+                    eprintln!("  {:14} | {} ({})", scheme.id(), t1.status, t1.status_note);
                 }
 
                 rows.push(CombinedRow {

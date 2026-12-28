@@ -1,0 +1,23 @@
+[default]
+
+[default.extend-words]
+binius = "binius"
+cantor = "cantor"
+ligerito = "ligerito"
+prelock = "prelock"
+prelocks = "prelocks"
+sumcheck = "sumcheck"
+clmul = "clmul"
+vpclmulqdq = "vpclmulqdq"
+vpxorq = "vpxorq"
+madvise = "madvise"
+hugepage = "hugepage"
+hugepages = "hugepages"
+pcol = "pcol"
+jcol = "jcol"
+indep = "indep"
+uninit = "uninit"
+flavour = "flavour"
+biregular = "biregular"
+whir = "whir"
+plonky = "plonky"

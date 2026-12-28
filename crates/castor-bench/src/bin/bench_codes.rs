@@ -4,19 +4,23 @@
 //! across `N in {2^20, 2^24, 2^28}` (default `h = 32` rows), excluding offline setup and Merkle
 //! hashing. Spawns isolated `--worker` subprocesses by default to also record exact kernel Peak RSS.
 
-use std::hint::black_box;
-use std::time::Instant;
+use std::{hint::black_box, time::Instant};
 
-use castor_bench::codes::{CodeScheme, build_encoder};
-use castor_bench::common::{
-    init_rayon_threads, median_f64, parse_usize_list, random_poly128_vec, self_peak_rss_mib,
-    sibling_csv_path, spawn_self_worker,
+use castor_bench::{
+    codes::{CodeScheme, build_encoder},
+    common::{
+        init_rayon_threads, median_f64, parse_usize_list, random_poly128_vec, self_peak_rss_mib,
+        sibling_csv_path, spawn_self_worker,
+    },
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser, Debug)]
-#[command(name = "bench_codes", about = "Table 3: Binary-field linear code encoding microbenchmark")]
+#[command(
+    name = "bench_codes",
+    about = "Table 3: Binary-field linear code encoding microbenchmark"
+)]
 struct Args {
     /// Comma-separated log2(N) message sizes (default: 20,24,28).
     #[arg(long, default_value = "20,24,28")]

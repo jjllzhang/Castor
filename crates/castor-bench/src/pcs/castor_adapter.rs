@@ -7,10 +7,12 @@ use castor::{
 };
 use rand::{SeedableRng, rngs::StdRng};
 
-use crate::common::HashChoice;
-use crate::pcs::{
-    CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob, PcsScheme,
-    PcsSecurityAudit, PreparedWitness,
+use crate::{
+    common::HashChoice,
+    pcs::{
+        CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob,
+        PcsScheme, PcsSecurityAudit, PreparedWitness,
+    },
 };
 
 enum CastorInner {
@@ -64,7 +66,8 @@ fn build_castor_config(
         0,
     )
     .map_err(|e| format!("{e}"))?;
-    let budget = CastorSecurityBudget::compute(params, outer, &inner).map_err(|e| format!("{e}"))?;
+    let budget =
+        CastorSecurityBudget::compute(params, outer, &inner).map_err(|e| format!("{e}"))?;
     let target = cfg.target_security_bits as f64;
     if budget.setup_bits < target || budget.commit_ood_bits < target || budget.rbr_bits < target {
         return Err(format!(
@@ -93,7 +96,12 @@ pub fn audit_castor(log_n: usize, log_inv_rate: usize, cfg: PcsBackendConfig) ->
             let stages_desc: Vec<String> = inner
                 .stages
                 .iter()
-                .map(|s| format!("(k={},r={},q={})", s.log_interleave, s.log_blowup, s.queries))
+                .map(|s| {
+                    format!(
+                        "(k={},r={},q={})",
+                        s.log_interleave, s.log_blowup, s.queries
+                    )
+                })
                 .collect();
             PcsSecurityAudit {
                 scheme: scheme.id().to_string(),
@@ -167,7 +175,8 @@ impl CastorAdapterPcs {
         } else {
             PcsScheme::CastorQuarter
         };
-        let mut rng = StdRng::seed_from_u64(cfg.seed ^ (log_n as u64) ^ ((log_inv_rate as u64) << 16));
+        let mut rng =
+            StdRng::seed_from_u64(cfg.seed ^ (log_n as u64) ^ ((log_inv_rate as u64) << 16));
         let inner = match cfg.hash {
             HashChoice::Blake3 => {
                 let prover = CastorPcs::<Blake3Hash>::setup(params, inner_sched, &mut rng).unwrap();

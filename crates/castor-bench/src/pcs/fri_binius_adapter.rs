@@ -6,34 +6,37 @@
 use std::time::Instant;
 
 use binius_alloc::GlobalAllocator;
-use binius_field::arch::OptimalPackedB128;
-use binius_field::{Ghash128b, PackedField};
+use binius_field::{Ghash128b, PackedField, arch::OptimalPackedB128};
 use binius_hash::{Blake3HashSuite, HashSuite, Sha256HashSuite};
 use binius_hash_prover::{BinaryMerkleTree, ParallelHashSuite};
-use binius_iop::basefold::verify_sumcheck_basefold;
-use binius_iop::channel::OracleSpec;
-use binius_iop::fri::{FRIParams, calculate_n_test_queries};
-use binius_iop::merkle_channel::{TranscriptMerkleCommitment, VerifierMerkleTranscriptChannel};
-use binius_iop::merkle_tree::{BinaryMerkleTreeScheme, Commitment};
-use binius_iop_prover::basefold::index_rounds::IndexNode;
-use binius_iop_prover::basefold::prove_sumcheck_basefold;
-use binius_iop_prover::fri::{self, FRIFoldProver};
-use binius_iop_prover::merkle_channel::{ProverMerkleCommitment, ProverMerkleTranscriptChannel};
-use binius_iop_prover::merkle_tree::MerkleTreeProver;
-use binius_iop_prover::merkle_tree::prover::BinaryMerkleTreeProver;
-use binius_math::FieldBuffer;
-use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval};
-use binius_math::ntt::NeighborsLastMultiThread;
-use binius_math::ntt::domain_context::GaoMateerPreExpanded;
-use binius_transcript::fiat_shamir::HasherChallenger;
-use binius_transcript::{ProverTranscript, VerifierTranscript};
-use castor::field::Poly128;
+use binius_iop::{
+    basefold::verify_sumcheck_basefold,
+    channel::OracleSpec,
+    fri::{FRIParams, calculate_n_test_queries},
+    merkle_channel::{TranscriptMerkleCommitment, VerifierMerkleTranscriptChannel},
+    merkle_tree::{BinaryMerkleTreeScheme, Commitment},
+};
+use binius_iop_prover::{
+    basefold::{index_rounds::IndexNode, prove_sumcheck_basefold},
+    fri::{self, FRIFoldProver},
+    merkle_channel::{ProverMerkleCommitment, ProverMerkleTranscriptChannel},
+    merkle_tree::{MerkleTreeProver, prover::BinaryMerkleTreeProver},
+};
+use binius_math::{
+    FieldBuffer,
+    multilinear::eq::{eq_ind, eq_ind_partial_eval},
+    ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
+};
+use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::HasherChallenger};
+use castor::algebra::fields::Poly128;
 use rayon::prelude::*;
 
-use crate::common::{HashChoice, evaluate_multilinear_lsb, poly128_to_ghash};
-use crate::pcs::{
-    CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob, PcsScheme,
-    PcsSecurityAudit, PreparedWitness,
+use crate::{
+    common::{HashChoice, evaluate_multilinear_lsb, poly128_to_ghash},
+    pcs::{
+        CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob,
+        PcsScheme, PcsSecurityAudit, PreparedWitness,
+    },
 };
 
 const FRI_LOG_INV_RATE: usize = 1; // rate 1/2 (standard FRI-Binius configuration)
@@ -78,10 +81,7 @@ pub struct FriBiniusPcs {
     audit: PcsSecurityAudit,
 }
 
-fn build_fri_params(
-    log_n: usize,
-    cfg: PcsBackendConfig,
-) -> Result<FRIParams<Ghash128b>, String> {
+fn build_fri_params(log_n: usize, cfg: PcsBackendConfig) -> Result<FRIParams<Ghash128b>, String> {
     if log_n < 2 {
         return Err(format!("FRI-Binius requires log_n >= 2 (got {log_n})"));
     }

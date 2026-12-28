@@ -6,16 +6,22 @@
 
 use std::time::Instant;
 
-use castor_bench::common::{
-    HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices, parse_usize_list,
-    random_point, random_poly128_vec, self_peak_rss_mib, sibling_csv_path, spawn_self_worker,
+use castor_bench::{
+    common::{
+        HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices,
+        parse_usize_list, random_point, random_poly128_vec, self_peak_rss_mib, sibling_csv_path,
+        spawn_self_worker,
+    },
+    pcs::{CastorInternalBreakdown, PcsBackendConfig, PcsScheme, build_pcs},
 };
-use castor_bench::pcs::{CastorInternalBreakdown, PcsBackendConfig, PcsScheme, build_pcs};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser, Debug)]
-#[command(name = "bench_pcs_suite", about = "Figure 2: Binary-field dense multilinear PCS benchmark suite")]
+#[command(
+    name = "bench_pcs_suite",
+    about = "Figure 2: Binary-field dense multilinear PCS benchmark suite"
+)]
 struct Args {
     /// Comma-separated log2(N) polynomial sizes (default: 20,22,24,26,28,30).
     #[arg(long, default_value = "20,22,24,26,28,30")]
@@ -161,7 +167,9 @@ fn run_worker(args: &Args) {
     // Warmup
     for _ in 0..args.warmup {
         let (cm, _, _) = pcs.commit(&evals, &prep).expect("warmup commit");
-        let (val, proof, _, _) = pcs.eval(&cm, &evals, &prep, &point, &[]).expect("warmup eval");
+        let (val, proof, _, _) = pcs
+            .eval(&cm, &evals, &prep, &point, &[])
+            .expect("warmup eval");
         verify_pool
             .install(|| pcs.verify(&cm, &point, val, &proof, &[]))
             .expect("warmup verify");
@@ -171,7 +179,10 @@ fn run_worker(args: &Args) {
     let mut runs: Vec<PcsIterSample> = Vec::with_capacity(args.iters.max(1));
 
     for iter_idx in 0..args.iters.max(1) {
-        let pt = random_point(log_n, args.seed ^ 0xABCD ^ ((iter_idx as u64) << 8) ^ (log_n as u64));
+        let pt = random_point(
+            log_n,
+            args.seed ^ 0xABCD ^ ((iter_idx as u64) << 8) ^ (log_n as u64),
+        );
         let (cm, c_ms, c_split) = pcs.commit(&evals, &prep).expect("commit");
         let (val, proof, e_ms, mut bd) = pcs.eval(&cm, &evals, &prep, &pt, &[]).expect("eval");
         let v_ms = verify_pool
@@ -293,11 +304,12 @@ fn main() {
                     r.peak_rss_mib = out.peak_rss_mib.max(r.peak_rss_mib);
                     r
                 } else {
-                    let status = if out.signal == Some(9) || out.stderr.contains("memory allocation") {
-                        "OOM"
-                    } else {
-                        "ERR"
-                    };
+                    let status =
+                        if out.signal == Some(9) || out.stderr.contains("memory allocation") {
+                            "OOM"
+                        } else {
+                            "ERR"
+                        };
                     PcsBenchRecord {
                         scheme: scheme.id().to_string(),
                         display_name: scheme.display_name().to_string(),
@@ -305,7 +317,12 @@ fn main() {
                         log_n,
                         threads,
                         status: status.to_string(),
-                        status_note: format!("exit={:?} sig={:?} {}", out.exit_code, out.signal, out.stderr.lines().last().unwrap_or("")),
+                        status_note: format!(
+                            "exit={:?} sig={:?} {}",
+                            out.exit_code,
+                            out.signal,
+                            out.stderr.lines().last().unwrap_or("")
+                        ),
                         setup_ms: 0.0,
                         commit_ms: 0.0,
                         eval_ms: 0.0,
@@ -348,7 +365,9 @@ fn main() {
         args.hash.as_str(),
         args.security_bits
     );
-    println!("| N | Threads | Scheme | Status | Commit (ms) | Eval (ms) | Verify (ms) | |cm| (B) | |pi| (KiB) | Peak RSS (MiB) |");
+    println!(
+        "| N | Threads | Scheme | Status | Commit (ms) | Eval (ms) | Verify (ms) | |cm| (B) | |pi| (KiB) | Peak RSS (MiB) |"
+    );
     println!("| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |");
     for r in &records {
         if r.status == "OK" {
