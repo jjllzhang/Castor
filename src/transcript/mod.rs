@@ -1,4 +1,4 @@
-//! Chained Fiat-Shamir transcript generic over `HashSpec` (`BLAKE3` default, `SHA-256` optional) (§5.3).
+//! Chained Fiat-Shamir transcript generic over `HashSpec` (`BLAKE3` default, `SHA-256` optional).
 //!
 //! Each round request binds:
 //! - explicit round type tag,
@@ -10,8 +10,8 @@
 //! Supports:
 //! - Commit-phase OOD derivation `H_ood(id, rt) -> (zetas, ell_0)` and joint-commitment
 //!   `H_ood^joint(id, B, rt, b) -> (zetas, ell_0)`.
-//! - Ordered distinct without-replacement column sampling (Protocol 1 Step 4).
-//! - Independent uniform with-replacement column sampling (Protocol 2 Steps 2 & 3).
+//! - Ordered distinct without-replacement column sampling (outer QA column opening).
+//! - Independent uniform with-replacement column sampling (inner RS-BEEP queries).
 
 use core::marker::PhantomData;
 use std::collections::HashMap;
@@ -112,7 +112,7 @@ impl<H: HashSpec> Transcript<H> {
     }
 
     /// Sample `count` distinct column indices in `0..width` uniformly without replacement,
-    /// preserving the exact sampled ordered `q`-tuple (Protocol 1 Step 4).
+    /// preserving the exact sampled ordered `q`-tuple.
     pub fn columns_without_replacement(
         &mut self,
         label: &[u8],
@@ -161,8 +161,8 @@ impl<H: HashSpec> Transcript<H> {
             .collect()
     }
 
-    /// Sample `count` independent uniform column indices in `0..width` WITH replacement
-    /// (Protocol 2 Steps 2 & 3), preserving the exact ordered tuple including multiplicities.
+    /// Sample `count` independent uniform column indices in `0..width` WITH replacement,
+    /// preserving the exact ordered tuple including multiplicities.
     pub fn columns_with_replacement(
         &mut self,
         label: &[u8],
@@ -208,7 +208,7 @@ impl<H: HashSpec> Transcript<H> {
     }
 }
 
-/// Commit-phase OOD oracle `H_ood(id, rt) -> ((zeta_1, ..., zeta_t), ell_0)` (§5.3).
+/// Commit-phase OOD oracle `H_ood(id, rt) -> ((zeta_1, ..., zeta_t), ell_0)`.
 pub fn derive_ood_points<H: HashSpec>(
     param_id: &Digest,
     root: &Digest,
@@ -235,7 +235,7 @@ pub fn derive_ood_points<H: HashSpec>(
     (pts, ell_0)
 }
 
-/// Joint-commitment OOD oracle `H_ood^joint(id, B, rt, b) -> ((zeta_{b,1..t}), ell_{0,b})` (§5.4).
+/// Joint-commitment OOD oracle `H_ood^joint(id, B, rt, b) -> ((zeta_{b,1..t}), ell_{0,b})`.
 pub fn derive_joint_ood_points<H: HashSpec>(
     param_id: &Digest,
     num_tables: usize,
@@ -267,7 +267,7 @@ pub fn derive_joint_ood_points<H: HashSpec>(
 }
 
 /// Deduplicate and sort a raw query tuple `raw` into `(unique_sorted, map_raw_to_unique)`
-/// so repeated positions are authenticated only once while preserving original order & multiplicity (§5.3).
+/// so repeated positions are authenticated only once while preserving original order & multiplicity.
 pub(crate) fn dedup_queries(raw: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let mut unique: Vec<usize> = raw.to_vec();
     unique.sort_unstable();

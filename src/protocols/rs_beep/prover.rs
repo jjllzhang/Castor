@@ -1,4 +1,4 @@
-//! Prover-side interleaved additive RS table and Protocol 2 folding prover.
+//! Prover-side interleaved additive RS table and RS-BEEP folding prover.
 
 use p3_maybe_rayon::prelude::*;
 
@@ -301,7 +301,7 @@ impl<H: HashSpec> RsBeepBackend<H> {
                 let next_prelocks = eval_mle_points(&msg, &next_xi_refs);
                 transcript.absorb_fields(b"beep-stage-prelocks", &next_prelocks);
 
-                // Protocol 2 Step 2: independent uniform WITH-replacement queries, deduplicated for Merkle auth.
+                // Independent uniform WITH-replacement queries, deduplicated for Merkle auth.
                 let raw_q = transcript.columns_with_replacement(
                     b"beep-stage-queries",
                     spec.queries,
@@ -366,7 +366,7 @@ impl<H: HashSpec> RsBeepBackend<H> {
                 });
                 cur_table = Some(next_table);
             } else {
-                // Protocol 2 Step 3: send plaintext final vector `v_S`, draw with-replacement queries `Q_S`.
+                // Terminal stage: send plaintext final vector `v_S`, draw with-replacement queries `Q_S`.
                 transcript.absorb_fields(b"beep-final-message", &msg);
                 let raw_q = transcript.columns_with_replacement(
                     b"beep-final-queries",

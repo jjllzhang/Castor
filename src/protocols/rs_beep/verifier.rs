@@ -1,4 +1,4 @@
-//! Compact Protocol 2 verifier with `O(q_S * K_S)` direct terminal point evaluation.
+//! Compact RS-BEEP verifier with `O(q_S * K_S)` direct terminal point evaluation.
 
 use super::{
     params::RsBeepSchedule,
@@ -51,7 +51,7 @@ impl RankOneConstraint {
     }
 }
 
-/// Compact public verifier key for Protocol 2.
+/// Compact public verifier key for RS-BEEP.
 #[derive(Clone)]
 pub(crate) struct RsBeepVerifier {
     pub(crate) schedule: RsBeepSchedule,

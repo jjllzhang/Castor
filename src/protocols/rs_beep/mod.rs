@@ -1,9 +1,9 @@
-//! Multi-stage rate-reducing interleaved additive Reed–Solomon folding IOPP (Protocol 2, §5.3).
+//! Multi-stage rate-reducing interleaved additive Reed–Solomon folding IOPP (`rs_beep`).
 //!
-//! Aligns with Protocol 2 and Theorem 5.3:
+//! Features:
 //! - Arbitrary per-stage schedules `(kappa_i, r_i, e_i, q_i)` with built-in presets
-//!   (`Balanced`, `Fast`, `Thm53`, `FixedRate8`).
-//! - Stage 0 (`i = 1` in the paper): joint `(c * h_1) × K_1` interleaved additive RS table via
+//!   (`Balanced`, `Fast`, `Asymptotic`, `FixedRate8`).
+//! - Stage 0: joint `(c * h_1) × K_1` interleaved additive RS table via
 //!   separate dynamic and static multiplier Merkle trees.
 //! - Virtual row folding (`t_fold = 4` default) with half-table OOD tags and quadratic sumcheck.
 //! - Independent uniform with-replacement queries deduplicated for Merkle openings while

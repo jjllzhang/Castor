@@ -121,7 +121,7 @@ pub fn audit_castor(log_n: usize, log_inv_rate: usize, cfg: PcsBackendConfig) ->
                 commit_ood_bits: Some(budget.commit_ood_bits),
                 commit_binding_list_size: "1 (commit-time t=2 OOD unique binding)".to_string(),
                 soundness_regime: format!(
-                    "Strict integer Johnson eq.(5.1) + rate-reducing RS ({})",
+                    "Strict integer Johnson + rate-reducing RS ({})",
                     cfg.schedule.name()
                 ),
                 query_counts: queries,
@@ -297,9 +297,9 @@ impl DensePcs for CastorAdapterPcs {
         let eval_ms = t0.elapsed().as_secs_f64() * 1e3;
         let sz = proof.size();
         let pi_bytes = sz.total_bytes();
-        // Manuscript §7.2: outer row-folding & code-switching breakdown includes the Stage-1 static
-        // multiplier table openings (`stage0_param_opening`); the inner folding IOPP bucket holds
-        // the dynamic RS spectrum commitment, pre-locks, and all dynamic inner folding/openings.
+        // Outer row-folding & code-switching breakdown includes the Stage-1 static multiplier
+        // table openings (`stage0_param_opening`); the inner folding IOPP bucket holds the
+        // dynamic RS spectrum commitment, pre-locks, and all dynamic inner folding/openings.
         let static_param_open_bytes = proof.inner.stage0_param_opening.values_bytes()
             + proof.inner.stage0_param_opening.authentication_bytes();
         let inner_pi_bytes = (sz.inner_opening + sz.spectrum_root + sz.inner_prelocks)

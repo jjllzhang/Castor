@@ -273,7 +273,7 @@ impl DensePcs for LigeritoPcs {
             &mut ch,
         );
         let eval_ms = t0.elapsed().as_secs_f64() * 1e3;
-        // Strictly exclude initial commitment cap (`|cm|`) from opening proof size `|pi|` (§7.1).
+        // Strictly exclude initial commitment cap (`|cm|`) from opening proof size `|pi|`.
         let cap_bytes = proof.ligerito.initial_cap.len() * 32;
         let pi_bytes = proof.ligerito.size_bytes().saturating_sub(cap_bytes);
         Ok((

@@ -1,5 +1,5 @@
 //! Configurable 256-bit collision-resistant hash primitives (`BLAKE3` default, `SHA-256` optional)
-//! with full domain separation for Merkle trees and chained Fiat-Shamir transcripts (§5.3 & §7.1).
+//! with full domain separation for Merkle trees and chained Fiat-Shamir transcripts.
 
 use core::{fmt, mem::MaybeUninit};
 
@@ -27,7 +27,7 @@ impl HashId {
     }
 }
 
-/// Distinct Merkle tree roles bound into leaf and internal node hashes (§5.3).
+/// Distinct Merkle tree roles bound into leaf and internal node hashes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum TreeKind {
@@ -37,7 +37,7 @@ pub enum TreeKind {
     InnerStatic = 4,
 }
 
-/// Complete domain-separation descriptor for a Merkle tree (§5.3):
+/// Complete domain-separation descriptor for a Merkle tree:
 /// binds tree kind, stage index, joint-commitment block count/index, element width, and leaf width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TreeDomain {

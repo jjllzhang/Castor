@@ -1,5 +1,5 @@
 //! Cubic spectral sumcheck with AVX-512 deferred reduction and fused bind+measure rounds
-//! over `Poly128`, generic over `HashSpec` (§5.2 Protocol 1 Step 5).
+//! over `Poly128`, generic over `HashSpec`.
 
 use core::mem::MaybeUninit;
 

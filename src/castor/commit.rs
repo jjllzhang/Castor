@@ -1,5 +1,5 @@
 //! Outer binary QA commitment (single-table and single-tree joint mode), commit-phase OOD
-//! derivation `H_ood` / `H_ood^joint`, and `Open` verification (Definition 2.12, §5.3–§5.4).
+//! derivation `H_ood` / `H_ood^joint`, and `Open` verification.
 
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ use crate::{
     transcript::{derive_joint_ood_points, derive_ood_points},
 };
 
-/// Single-table outer QA commitment `cm = (rt, U)` (§5.3).
+/// Single-table outer QA commitment `cm = (rt, U)`.
 ///
 /// With default `t = 2` commit-phase OOD row points, `size_bytes() = 32 + 32 * h`
 /// (`1,056 B` at `h = 32`).
@@ -43,7 +43,7 @@ impl CastorCommitment {
     }
 }
 
-/// Single-tree joint commitment `cm_joint = (rt, U_1, ..., U_B)` for `B` polynomials (§5.4).
+/// Single-tree joint commitment `cm_joint = (rt, U_1, ..., U_B)` for `B` polynomials.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JointCommitment {
     pub root: Digest,
@@ -72,7 +72,7 @@ impl JointCommitment {
     }
 }
 
-/// Opening auxiliary proof for `Open(pp, cm; f, aux)` (Definition 2.12, §5.3–§5.4).
+/// Opening auxiliary proof for `Open(pp, cm; f, aux)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenAux {
     /// Strictly increasing column indices in `0..n` whose columns are authenticated.
@@ -114,7 +114,7 @@ impl Code {
         self.encoder.spectra()
     }
 
-    /// Pure online parity encoding (no Merkle hashing, no OOD tags) for Table 3 microbenchmarks.
+    /// Pure online parity encoding (no Merkle hashing, no OOD tags) for code encoding benchmarks.
     pub(crate) fn encode_parity_only(&self, witness: &[F]) -> Result<AlignedBuf<F>, CastorError> {
         self.check_witness(witness)?;
         Ok(self
@@ -163,7 +163,7 @@ impl Code {
         ))
     }
 
-    /// Single-tree joint commitment for `B >= 1` polynomials (§5.4).
+    /// Single-tree joint commitment for `B >= 1` polynomials.
     pub(crate) fn commit_joint_with_timings<H: HashSpec>(
         &self,
         witnesses: Vec<Vec<F>>,
@@ -184,7 +184,7 @@ impl Code {
         let domain = TreeDomain::outer_joint(F::NUM_BYTES, rows, num_tables);
 
         let start = Instant::now();
-        // Encode each table's parity via Algorithm 1.
+        // Encode each table's parity via the systematic binary QA encoder.
         let parities: Vec<AlignedBuf<F>> = witnesses
             .iter()
             .map(|w| self.encoder.encode_parity(w, rows))
@@ -270,7 +270,7 @@ impl Code {
         ))
     }
 
-    /// Verify `Open(pp, cm; f, aux)` (Definition 2.12, §5.3): authenticates `aux.indices` against
+    /// Verify `Open(pp, cm; f, aux)`: authenticates `aux.indices` against
     /// `cm.root`, verifies `M P == U` at `H_ood(id, rt)`, and checks that at least `n - radius`
     /// authenticated columns match `Enc(M)`.
     pub(crate) fn verify_open<H: HashSpec>(
@@ -331,7 +331,7 @@ impl Code {
         Ok(())
     }
 
-    /// Verify block `block_idx` of a single-tree joint commitment `Open` (§5.4).
+    /// Verify block `block_idx` of a single-tree joint commitment `Open`.
     pub(crate) fn verify_open_joint<H: HashSpec>(
         &self,
         commitment: &JointCommitment,
@@ -436,7 +436,7 @@ impl Code {
 }
 
 impl ColumnVerifier {
-    /// Commit-phase OOD oracle `H_ood(id, rt) -> ((zeta_1..t), ell_0)` (§5.3).
+    /// Commit-phase OOD oracle `H_ood(id, rt) -> ((zeta_1..t), ell_0)`.
     pub(crate) fn outer_ood<H: HashSpec>(&self, root: &Digest) -> (Vec<Vec<F>>, Digest) {
         derive_ood_points::<H>(
             &self.param_id,
@@ -446,7 +446,7 @@ impl ColumnVerifier {
         )
     }
 
-    /// Single-tree joint commitment OOD oracle `H_ood^joint(id, B, rt, b)` (§5.4).
+    /// Single-tree joint commitment OOD oracle `H_ood^joint(id, B, rt, b)`.
     pub(crate) fn joint_ood<H: HashSpec>(
         &self,
         num_tables: usize,
@@ -513,7 +513,7 @@ impl ColumnVerifier {
 }
 
 /// Compute public parameter digest `id` binding geometry, field/hash, schedule, spectra, and
-/// static Stage-1 RS Merkle root `rt_stat` (§5.3).
+/// static Stage-1 RS Merkle root `rt_stat`.
 pub(crate) fn compute_param_id<H: HashSpec>(
     params: PcsParams,
     schedule: &crate::protocols::rs_beep::RsBeepSchedule,
@@ -607,7 +607,7 @@ impl<H: HashSpec> CommitmentData<H> {
     }
 }
 
-/// Retained single-tree joint commitment data for `B` tables (§5.4).
+/// Retained single-tree joint commitment data for `B` tables.
 pub struct JointCommitmentData<H: HashSpec = Blake3Hash> {
     pub(crate) witnesses: Vec<Vec<F>>,
     packed: Vec<F>,

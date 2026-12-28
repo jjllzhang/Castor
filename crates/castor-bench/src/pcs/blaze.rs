@@ -5,7 +5,7 @@
 //!   (`Repeat(4x) -> Permute(pi1) -> PrefixXOR -> Permute(pi2) -> PrefixXOR`) and committed via
 //!   domain-separated Merkle tree (`castor::protocols::merkle::MerkleTree<H>`, `BLAKE3` / `SHA-256`).
 //! - Short-code RAA distance certification (`[BCF+25, §8]`): requires `k >= 2^20` (`N >= 2^25`);
-//!   smaller scales return `N/A` per manuscript §7.1 (tests can bypass via `new_unchecked_for_test`).
+//!   smaller scales return `N/A` (tests can bypass via `new_unchecked_for_test`).
 //! - Online `Eval` & `Verify` (100-bit pure RBR, 0-bit PoW):
 //!   1. Row fold at random `alpha` (`h` claimed row evaluations sent; verifier checks target eval).
 //!   2. Compute intermediate RAA vectors `u1 = Rep4(m*)`, `u2 = pi1(u1)`, `u3 = Acc(u2)`,
@@ -43,7 +43,7 @@ use crate::{
     },
 };
 
-const BLAZE_LOG_ROWS: usize = 5; // h = 32 rows (matches Table 3 and Castor)
+const BLAZE_LOG_ROWS: usize = 5; // h = 32 rows (matches code benchmark and Castor)
 const BLAZE_MIN_LOG_N: usize = 25; // k >= 2^20 => N >= 2^25 per [BCF+25, §8]
 const BLAZE_CERTIFIED_HALF_DIST: f64 = 0.095; // delta = 0.19 => delta/2 = 0.095
 const BASEFOLD_FOLD_ARITY: usize = 4; // coset bundling arity 2^4 = 16 for compact BaseFold proofs

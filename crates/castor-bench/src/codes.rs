@@ -1,12 +1,12 @@
-//! Table 3: Pure online matrix encoders for all five binary-field linear code families over
+//! Pure online matrix encoders for binary-field linear code families over
 //! `Poly128 = GF(2^128)` (column-major layout `msg[col * rows + row]`, no setup or Merkle hashing).
 //!
 //! 1. Additive subspace RS code (`[LCH14, DP24]`, `rho = 1/2`) via `flock_core::ntt::AdditiveNttF128`
 //! 2. Ternary-group binary-field QA code (`[LLXYY26b]`, `rho = 1/2`, zero-padded to `3^ceil(log3 k)`)
 //! 3. Sketch + RS code `Bolt-max` (`[GNR26]`, `rho = 4/5`, Capalbo `d=8/64` expander from `bolt-rs` + RS on `k/8`)
 //! 4. Packed RAA code `Blaze` (`[BCF+25]`, `rho = 1/4`, repeat 4x + 2 random perms + prefix-XOR)
-//! 5. Castor QA code Algorithm 1 (`rho = 1/2`, `c = 2`)
-//! 6. Castor QA code Algorithm 1 (`rho = 1/4`, `c = 4`)
+//! 5. Castor QA code (`rho = 1/2`, `c = 2`)
+//! 6. Castor QA code (`rho = 1/4`, `c = 4`)
 
 use bolt_rs::{binary_fields::BinaryElem8, expander::ExpanderMatrix};
 use castor::{
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{poly128_slice_as_f128, poly128_slice_as_f128_mut};
 
-/// All six Table 3 linear-code benchmark schemes.
+/// All six linear-code benchmark schemes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodeScheme {
@@ -63,8 +63,8 @@ impl CodeScheme {
             Self::TernaryQa => "Ternary QA [LLXYY26b]",
             Self::BoltMax => "Sketch+RS Bolt-max [GNR26]",
             Self::BlazeRaa => "Packed RAA Blaze [BCF+25]",
-            Self::CastorHalf => "Castor QA Alg.1 (rho=1/2)",
-            Self::CastorQuarter => "Castor QA Alg.1 (rho=1/4)",
+            Self::CastorHalf => "Castor QA (rho=1/2)",
+            Self::CastorQuarter => "Castor QA (rho=1/4)",
         }
     }
 
@@ -77,7 +77,7 @@ impl CodeScheme {
     }
 }
 
-/// Zero-copy encoded output buffer returned by Table 3 encoders.
+/// Zero-copy encoded output buffer returned by online matrix encoders.
 pub enum EncodedBuf {
     Vec(Vec<Poly128>),
     Aligned(AlignedBuf<Poly128>),
@@ -92,7 +92,7 @@ impl AsRef<[Poly128]> for EncodedBuf {
     }
 }
 
-/// Common online matrix encoder interface for Table 3.
+/// Common online matrix encoder interface.
 /// Input `msg` has length `rows * cols` in column-major order (`msg[col * rows + row]`).
 pub trait MatrixCodeEncoder: Send + Sync {
     fn scheme(&self) -> CodeScheme;
@@ -105,7 +105,7 @@ pub trait MatrixCodeEncoder: Send + Sync {
     fn encode(&self, msg: &[Poly128]) -> EncodedBuf;
 }
 
-/// Construct any Table 3 encoder for `(rows, cols)` (offline setup excluded from encode timing).
+/// Construct any benchmarked linear-code encoder for `(rows, cols)` (offline setup excluded from encode timing).
 pub fn build_encoder(
     scheme: CodeScheme,
     rows: usize,
@@ -759,7 +759,7 @@ impl MatrixCodeEncoder for BlazeRaaEncoder {
 }
 
 // ============================================================================
-// 5 & 6. Castor QA Code Algorithm 1 (rho = 1/2 and rho = 1/4)
+// 5 & 6. Castor QA Code (rho = 1/2 and rho = 1/4)
 // ============================================================================
 
 pub struct CastorQaEncoder {
@@ -827,7 +827,7 @@ mod tests {
     use crate::common::random_poly128_vec;
 
     #[test]
-    fn all_six_table3_encoders_are_linear_and_consistent() {
+    fn all_six_code_encoders_are_linear_and_consistent() {
         let rows = 8;
         let cols = 128;
         let a = random_poly128_vec(rows * cols, 101);

@@ -1,4 +1,4 @@
-//! Unified dense `GF(2^128)` multilinear PCS adapters for Figure 2, Table 4, and Figure 3.
+//! Unified dense `GF(2^128)` multilinear PCS adapters for comparative PCS and SNARK benchmarks.
 //!
 //! Backends (all normalized to `target_security_bits = 100`, `0`-bit PoW, configurable 256-bit
 //! hash `BLAKE3` / `SHA-256`, standard LSB-first hypercube evaluation order):
@@ -6,8 +6,8 @@
 //! 2. `Blaze` (`[BCF+25]`, RAA code-switching + sumchecks + product-GKR + binary BaseFold, `N >= 2^25`)
 //! 3. `Ligerito` (`[NA25]`, `succinctlabs/flock` `LigeritoProfile::Fast100`, 0-bit PoW)
 //! 4. `FRI-Binius` (`[DP24b]`, `IrreducibleOSS/binius64` BaseFold + FRI over `Ghash128b`, 0-bit PoW)
-//! 5. `Castor (rho=1/2)` (Protocols 1–2, Algorithm 1, rate-reducing inner RS IOPP)
-//! 6. `Castor (rho=1/4)` (Protocols 1–2, Algorithm 1, rate-reducing inner RS IOPP)
+//! 5. `Castor (rho=1/2)` (outer binary QA code + rate-reducing inner RS-BEEP IOPP)
+//! 6. `Castor (rho=1/4)` (outer binary QA code + rate-reducing inner RS-BEEP IOPP)
 
 pub mod binius_sqrt;
 pub mod blaze;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::HashChoice;
 
-/// All six dense multilinear PCS configurations benchmarked in Figure 2, Table 4, and Figure 3.
+/// All six dense multilinear PCS configurations supported by the benchmark suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PcsScheme {
@@ -112,7 +112,7 @@ impl Default for PcsBackendConfig {
     }
 }
 
-/// Concrete per-scale security & parameter audit metadata exported for §7.1 transparency.
+/// Concrete per-scale security & parameter audit metadata exported by `dump_security_audit`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PcsSecurityAudit {
     pub scheme: String,
@@ -136,7 +136,7 @@ pub struct PcsSecurityAudit {
     pub notes: String,
 }
 
-/// Castor-only internal timing and proof-size breakdown for §7.2 analysis.
+/// Castor-only internal timing and proof-size breakdown.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CastorInternalBreakdown {
     pub commit_encode_merkle_ms: f64,
@@ -165,7 +165,7 @@ pub struct CommittedHandle {
     /// 256-bit cryptographic digest of the public commitment (`rt`, cap, or `(rt, U)`),
     /// bound into outer SNARK Fiat-Shamir transcripts before PIOP challenges are sampled.
     pub cm_digest: [u8; 32],
-    /// Commit-phase chained OOD transcript digest `ell_0` (Castor §5.2); `[0u8; 32]` for
+    /// Commit-phase chained OOD transcript digest `ell_0` (Castor); `[0u8; 32]` for
     /// baselines without a commit-phase OOD digest.
     pub cm_ell0: [u8; 32],
 }
@@ -173,11 +173,11 @@ pub struct CommittedHandle {
 /// Opaque backend-specific opening proof returned by `eval`.
 pub struct PcsProofBlob {
     pub inner: Box<dyn Any + Send + Sync>,
-    /// Opening proof size `|pi|` strictly excluding the public commitment `|cm|` (§7.1–7.2).
+    /// Opening proof size `|pi|` strictly excluding the public commitment `|cm|`.
     pub pi_bytes: usize,
 }
 
-/// Unified dense `GF(2^128)` multilinear PCS trait shared by Figure 2 and Table 4 / Figure 3.
+/// Unified dense `GF(2^128)` multilinear PCS trait shared across PCS and SNARK benchmarks.
 pub trait DensePcs: Send + Sync {
     fn scheme(&self) -> PcsScheme;
     fn log_n(&self) -> usize;

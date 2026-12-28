@@ -1,4 +1,4 @@
-//! Opening proof structures and canonical wire serialization for Protocols 1 & 3.
+//! Opening proof structures and canonical wire serialization for single and batch evaluations.
 
 use crate::{
     ChallengeField as F, ProofSizeBreakdown,
@@ -10,9 +10,9 @@ use crate::{
     },
 };
 
-/// Opening proof produced by `CastorPcs::eval` (Protocol 1 + Protocol 2).
+/// Opening proof produced by `CastorPcs::eval` (outer QA opening + inner RS-BEEP proof).
 ///
-/// Strictly excludes `CastorCommitment` (`|pi|`, §7.2).
+/// Strictly excludes `CastorCommitment` (opening proof size `|pi|`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CastorProof {
     pub outer_folds: Vec<BeepFoldStep>,
@@ -55,7 +55,7 @@ impl CastorProof {
     }
 }
 
-/// Evaluation claim `(table_idx, point, value)` for Protocol 3 (`BatchEval`, §5.4).
+/// Evaluation claim `(table_idx, point, value)` for batched openings (`BatchEval`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvalClaim<'a> {
     pub table_idx: usize,
@@ -63,7 +63,7 @@ pub struct EvalClaim<'a> {
     pub value: F,
 }
 
-/// Outer column openings for Protocol 3 (`BatchEval`), distinguishing independent commitments
+/// Outer column openings for batched evaluation (`BatchEval`), distinguishing independent commitments
 /// (`B` separate Merkle multiproofs) from single-tree joint commitment (`1` shared multiproof).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BatchOuterOpenings {
@@ -98,7 +98,7 @@ impl BatchOuterOpenings {
     }
 }
 
-/// Batch evaluation proof produced by Protocol 3 (`BatchEval`) + single Protocol 2 opening (§5.4).
+/// Batch evaluation proof produced by `BatchEval` + single inner RS-BEEP opening.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchCastorProof {
     pub outer_folds: Vec<BeepFoldStep>,

@@ -1,4 +1,4 @@
-//! Compact verifier implementation for Protocols 1 & 3 (`CastorVerifier`).
+//! Compact verifier implementation for single and batch evaluation (`CastorVerifier`).
 
 use std::time::Instant;
 
@@ -41,7 +41,7 @@ impl<H: HashSpec> CastorVerifier<H> {
         self.inner.param_root
     }
 
-    /// Protocol 1 verifier: single-table multilinear evaluation.
+    /// Verify a single-table multilinear evaluation proof.
     pub fn verify(
         &self,
         commitment: &CastorCommitment,
@@ -78,7 +78,7 @@ impl<H: HashSpec> CastorVerifier<H> {
         )
     }
 
-    /// Protocol 3 verifier for independent commitments.
+    /// Verify a batch evaluation proof over independent commitments.
     pub fn verify_batch_independent(
         &self,
         commitments: &[&CastorCommitment],
@@ -119,7 +119,7 @@ impl<H: HashSpec> CastorVerifier<H> {
         )
     }
 
-    /// Protocol 3 verifier for single-tree joint commitment.
+    /// Verify a batch evaluation proof over a single-tree joint commitment.
     pub fn verify_batch_joint(
         &self,
         commitment: &JointCommitment,
@@ -389,7 +389,7 @@ impl<H: HashSpec> CastorVerifier<H> {
         }
         s_sc_0 += tau_pow * s_cur;
 
-        // Step 5: cubic sumcheck reduction and endpoint identity eq. (5.7).
+        // Step 5: cubic sumcheck reduction and endpoint identity check.
         let (final_sum, r) = sumcheck::reduce(sumcheck, s_sc_0, transcript);
 
         let start = Instant::now();
@@ -433,7 +433,7 @@ impl<H: HashSpec> CastorVerifier<H> {
             return Err(InvalidProof("cubic sumcheck evaluation"));
         }
 
-        // Step 6: handoff to Protocol 2 verifier.
+        // Step 6: handoff to inner RS-BEEP verifier.
         let start = Instant::now();
         transcript.absorb_fields(b"cubic-endpoint-values", endpoints);
         let beta = transcript.field(b"inner-beta");

@@ -1,4 +1,4 @@
-//! Systematic binary QA matrix encoder (2-factor L2-tiled Algorithm 1 + fused Merkle commit).
+//! Systematic binary QA matrix encoder (2-factor L2-tiled QA FFT + fused Merkle commit).
 
 use core::mem::MaybeUninit;
 
@@ -6,8 +6,8 @@ use p3_maybe_rayon::prelude::*;
 
 use super::{
     fft::{
-        alg1_fwd_inner_bytes, alg1_fwd_top, alg1_inv_inner_bytes, alg1_inv_top, forward_transform,
-        inverse_transform,
+        forward_transform, inverse_transform, qa_fwd_inner_bytes, qa_fwd_top, qa_inv_inner_bytes,
+        qa_inv_top,
     },
     rayon_threads,
 };
@@ -19,11 +19,11 @@ use crate::{
 };
 
 // ============================================================================
-// QA Systematic Matrix Encoder (2-Factor Tiled Algorithm 1 + Optional Fused Merkle)
+// QA Systematic Matrix Encoder (2-Factor Tiled QA FFT + Optional Fused Merkle)
 // ============================================================================
 
-/// Choose internal cache-friendly `(tile_cols, num_tiles)` factorization for 2-factor tiled Algorithm 1.
-fn choose_alg1_tiling(cols: usize, rows: usize, elem_bytes: usize) -> Option<(usize, usize)> {
+/// Choose internal cache-friendly `(tile_cols, num_tiles)` factorization for 2-factor tiled QA encoding.
+fn choose_qa_tiling(cols: usize, rows: usize, elem_bytes: usize) -> Option<(usize, usize)> {
     debug_assert!(cols.is_power_of_two() && rows.is_power_of_two());
     let col_bytes = rows * elem_bytes;
     if rows <= 128 && cols >= 4096 && col_bytes <= 2048 {
@@ -46,8 +46,8 @@ fn choose_alg1_tiling(cols: usize, rows: usize, elem_bytes: usize) -> Option<(us
     None
 }
 
-/// Process a single mirror stripe `(s, sp)` in Stage 2: forward upper Algorithm 1, top `mul_omega`,
-/// pointwise spectral multiply, inverse top `mul_omega`, inverse upper Algorithm 1, and scatter.
+/// Process a single mirror stripe `(s, sp)` in Stage 2: forward upper QA layers, top `mul_omega`,
+/// pointwise spectral multiply, inverse top `mul_omega`, inverse upper QA layers, and scatter.
 ///
 /// Scales the final parity block (the only block when `c = 2`) in place to avoid an extra copy.
 #[allow(clippy::too_many_arguments)]
@@ -72,14 +72,14 @@ unsafe fn process_stage2_mirror_stripe(
     let stripe_cols = 4 * num_tiles;
     let col_bytes = rows * Poly128::NUM_BYTES;
 
-    alg1_fwd_inner_bytes(
+    qa_fwd_inner_bytes(
         Poly128::as_bytes_mut(stripe),
         stripe_cols,
         col_bytes,
         3,
         2 + b,
     );
-    alg1_fwd_top(stripe, rows);
+    qa_fwd_top(stripe, rows);
 
     for blk in 0..parity_blocks {
         let spec_blk = &spectra[blk * cols..(blk + 1) * cols];
@@ -133,8 +133,8 @@ unsafe fn process_stage2_mirror_stripe(
             stripe
         };
 
-        alg1_inv_top(target, rows);
-        alg1_inv_inner_bytes(
+        qa_inv_top(target, rows);
+        qa_inv_inner_bytes(
             Poly128::as_bytes_mut(target),
             stripe_cols,
             col_bytes,
@@ -158,7 +158,7 @@ unsafe fn process_stage2_mirror_stripe(
     }
 }
 
-/// Systematic binary QA matrix encoder implementing Algorithm 1 over `Poly128`.
+/// Systematic binary QA matrix encoder over `Poly128`.
 pub struct QaEncoder {
     log_cols: usize,
     log_inv_rate: usize,
@@ -193,7 +193,7 @@ impl QaEncoder {
         &self.spectra
     }
 
-    /// Encode a single row of length `k` into `c * k` elements `(v, u_2, ..., u_c)` via Algorithm 1.
+    /// Encode a single row of length `k` into `c * k` elements `(v, u_2, ..., u_c)`.
     pub fn encode_row(&self, row: &[Poly128]) -> Vec<Poly128> {
         let cols = self.cols();
         let inv_rate = self.inv_rate();
@@ -213,14 +213,14 @@ impl QaEncoder {
         out
     }
 
-    /// Pure online matrix encoding (no Merkle hashing, used by Table 3 microbenchmarks).
+    /// Pure online matrix encoding (no Merkle hashing, used by code encoding benchmarks).
     ///
     /// Input `witness` is column-interleaved `[col][row]` (`cols * rows` elements).
     /// Returns parity blocks `u_2, ..., u_c` in natural column order (`(c - 1) * cols * rows`).
     pub fn encode_parity(&self, witness: &[Poly128], rows: usize) -> AlignedBuf<Poly128> {
         let cols = self.cols();
         assert_eq!(witness.len(), cols * rows);
-        if let Some((tile_cols, num_tiles)) = choose_alg1_tiling(cols, rows, Poly128::NUM_BYTES) {
+        if let Some((tile_cols, num_tiles)) = choose_qa_tiling(cols, rows, Poly128::NUM_BYTES) {
             self.encode_tiled_parity_only(witness, rows, tile_cols, num_tiles)
         } else {
             self.encode_row_blocked_parity_only(witness, rows)
@@ -237,7 +237,7 @@ impl QaEncoder {
     ) -> (AlignedBuf<Poly128>, MerkleTree<H>) {
         let cols = self.cols();
         assert_eq!(witness.len(), cols * rows);
-        if let Some((tile_cols, num_tiles)) = choose_alg1_tiling(cols, rows, Poly128::NUM_BYTES) {
+        if let Some((tile_cols, num_tiles)) = choose_qa_tiling(cols, rows, Poly128::NUM_BYTES) {
             self.encode_and_commit_tiled::<H>(witness, rows, tile_cols, num_tiles, domain)
         } else {
             let parity = self.encode_row_blocked_parity_only(witness, rows);
@@ -246,7 +246,7 @@ impl QaEncoder {
         }
     }
 
-    /// Shared Stage 2 for 2-factor tiled Algorithm 1: parallel mirror-stripe upper transform,
+    /// Shared Stage 2 for 2-factor tiled QA encoding: parallel mirror-stripe upper transform,
     /// spectral multiply, inverse upper transform, and scatter into natural parity tiles.
     #[allow(clippy::too_many_arguments)]
     fn run_tiled_stage2(
@@ -308,7 +308,7 @@ impl QaEncoder {
             });
     }
 
-    /// Pure 2-factor tiled Algorithm 1 without Merkle hashing.
+    /// Pure 2-factor tiled QA parity encoding without Merkle hashing.
     pub(super) fn encode_tiled_parity_only(
         &self,
         witness: &[Poly128],
@@ -332,7 +332,7 @@ impl QaEncoder {
         work.prefault_parallel();
         parity.prefault_parallel();
 
-        // Stage 1: per tile, run Algorithm 1 inner layers 2..=a and scatter into mirror stripes.
+        // Stage 1: per tile, run inner pure-XOR layers 2..=a and scatter into mirror stripes.
         {
             let work_ptr = work.as_mut_ptr().cast::<Poly128>() as usize;
             let tile_chunk = (num_tiles / (rayon_threads().max(1) * 2)).max(1);
@@ -346,7 +346,7 @@ impl QaEncoder {
                     for (local_t, src_tile) in wit_group.chunks_exact(tile_elems).enumerate() {
                         let t = t_base + local_t;
                         tile_buf.copy_from_slice(src_tile);
-                        alg1_fwd_inner_bytes(
+                        qa_fwd_inner_bytes(
                             Poly128::as_bytes_mut(&mut tile_buf),
                             tile_cols,
                             col_bytes,
@@ -383,14 +383,14 @@ impl QaEncoder {
         drop(work);
         let mut parity = unsafe { parity.assume_init() };
 
-        // Stage 3: per natural parity tile `(blk, t)`, run Algorithm 1 inverse inner layers `a..=2`.
+        // Stage 3: per natural parity tile `(blk, t)`, run inverse inner layers `a..=2`.
         parity.par_chunks_exact_mut(tile_elems).for_each(|tile| {
-            alg1_inv_inner_bytes(Poly128::as_bytes_mut(tile), tile_cols, col_bytes, a, 2);
+            qa_inv_inner_bytes(Poly128::as_bytes_mut(tile), tile_cols, col_bytes, a, 2);
         });
         parity
     }
 
-    /// Fused 2-factor tiled Algorithm 1 + natural-order domain-separated Merkle tree construction.
+    /// Fused 2-factor tiled QA encoding + natural-order domain-separated Merkle tree construction.
     pub(super) fn encode_and_commit_tiled<H: HashSpec>(
         &self,
         witness: &[Poly128],
@@ -428,7 +428,7 @@ impl QaEncoder {
         work.prefault_parallel();
         parity.prefault_parallel();
 
-        // Stage 1: FUSED systematic Merkle subtree hashing + Algorithm 1 inner layers + mirror scatter.
+        // Stage 1: FUSED systematic Merkle subtree hashing + QA inner layers + mirror scatter.
         {
             let sys_arena = &mut subtrees[..2 * cols];
             let work_ptr = work.as_mut_ptr().cast::<Poly128>() as usize;
@@ -464,7 +464,7 @@ impl QaEncoder {
                             );
                         }
                         tile_buf.copy_from_slice(src_tile);
-                        alg1_fwd_inner_bytes(
+                        qa_fwd_inner_bytes(
                             Poly128::as_bytes_mut(&mut tile_buf),
                             tile_cols,
                             col_bytes,
@@ -501,7 +501,7 @@ impl QaEncoder {
         drop(work);
         let mut parity = unsafe { parity.assume_init() };
 
-        // Stage 3: FUSED Algorithm 1 inverse inner layers + natural-order parity Merkle subtrees.
+        // Stage 3: FUSED QA inverse inner layers + natural-order parity Merkle subtrees.
         {
             let par_arena = &mut subtrees[2 * cols..];
             parity
@@ -509,7 +509,7 @@ impl QaEncoder {
                 .zip(par_arena.par_chunks_exact_mut(tile_digests))
                 .enumerate()
                 .for_each(|(global_t, (tile, arena_slice))| {
-                    alg1_inv_inner_bytes(Poly128::as_bytes_mut(tile), tile_cols, col_bytes, a, 2);
+                    qa_inv_inner_bytes(Poly128::as_bytes_mut(tile), tile_cols, col_bytes, a, 2);
                     let leaf_base_tile = cols + global_t * tile_cols;
                     for (s_idx, (sub_block, leaf_chunk)) in arena_slice
                         .chunks_exact_mut(block_len)
@@ -534,7 +534,7 @@ impl QaEncoder {
         (parity, tree)
     }
 
-    /// Direct / row-blocked Algorithm 1 parity encoding for small or tall matrices.
+    /// Direct / row-blocked QA parity encoding for small or tall matrices.
     fn encode_row_blocked_parity_only(
         &self,
         witness: &[Poly128],

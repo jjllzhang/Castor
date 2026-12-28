@@ -1,4 +1,4 @@
-//! Prover implementation for Protocols 1 & 3 (`CastorPcs`).
+//! Prover implementation for single and batch evaluation (`CastorPcs`).
 
 use std::time::Instant;
 
@@ -83,7 +83,7 @@ impl<H: HashSpec> CastorPcs<H> {
         }
     }
 
-    /// Pure online binary QA parity encoding without Merkle hashing (for Table 3 microbenchmarks).
+    /// Pure online binary QA parity encoding without Merkle hashing (for code encoding benchmarks).
     pub fn encode_parity_only(&self, witness: &[F]) -> Result<AlignedBuf<F>, CastorError> {
         self.code.encode_parity_only(witness)
     }
@@ -118,7 +118,7 @@ impl<H: HashSpec> CastorPcs<H> {
         self.code.commit_joint_with_timings::<H>(witnesses)
     }
 
-    /// Verify `Open(pp, cm; f, aux)` (Definition 2.12, §5.3).
+    /// Verify `Open(pp, cm; f, aux)`.
     pub fn open_verify(
         &self,
         commitment: &CastorCommitment,
@@ -129,7 +129,7 @@ impl<H: HashSpec> CastorPcs<H> {
         self.code.verify_open::<H>(commitment, witness, aux, radius)
     }
 
-    /// Verify block `block_idx` of a single-tree joint commitment `Open` (§5.4).
+    /// Verify block `block_idx` of a single-tree joint commitment `Open`.
     pub fn open_verify_joint(
         &self,
         commitment: &JointCommitment,
@@ -142,7 +142,7 @@ impl<H: HashSpec> CastorPcs<H> {
             .verify_open_joint::<H>(commitment, block_idx, witness, aux, radius)
     }
 
-    /// Protocol 1: single-table multilinear evaluation proof.
+    /// Single-table multilinear evaluation proof.
     pub fn eval(
         &self,
         data: &CommitmentData<H>,
@@ -195,7 +195,7 @@ impl<H: HashSpec> CastorPcs<H> {
         ))
     }
 
-    /// Protocol 3 (independent commitments): batch evaluation of `p` claims across `B` commitments.
+    /// Batch evaluation of `p` claims across `B` independent commitments.
     pub fn batch_eval_independent(
         &self,
         tables: &[&CommitmentData<H>],
@@ -238,7 +238,7 @@ impl<H: HashSpec> CastorPcs<H> {
         ))
     }
 
-    /// Protocol 3 (single-tree joint commitment): batch evaluation sharing ONE outer Merkle multiproof.
+    /// Batch evaluation for a single-tree joint commitment sharing ONE outer Merkle multiproof.
     pub fn batch_eval_joint(
         &self,
         data: &JointCommitmentData<H>,
@@ -357,7 +357,7 @@ impl<H: HashSpec> CastorPcs<H> {
             all_zetas.push(zetas);
         }
 
-        // First-round binding (§5.3): param_id, mode, (B, p), ordered commitments + ell_{0,b}, claims.
+        // First-round binding: param_id, mode, (B, p), ordered commitments + ell_{0,b}, claims.
         bind_header(
             transcript,
             &self.code.verifier.param_id,
@@ -694,7 +694,7 @@ impl<H: HashSpec> CastorPcs<H> {
         let cubic = sumcheck::prove(&spectrum, selectors, self.code.spectra(), transcript);
         let sumcheck_time = start.elapsed();
 
-        // Step 6: endpoints, `beta`, `sigma'_{0..t'}`, handoff to Protocol 2.
+        // Step 6: endpoints, `beta`, `sigma'_{0..t'}`, handoff to inner RS-BEEP prover.
         let start = Instant::now();
         transcript.absorb_fields(b"cubic-endpoint-values", &cubic.endpoints);
         let beta = transcript.field(b"inner-beta");

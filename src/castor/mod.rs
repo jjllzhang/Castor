@@ -1,12 +1,12 @@
-//! Castor multilinear polynomial commitment scheme (Protocols 1–3, §5.2–§5.4).
+//! Castor multilinear polynomial commitment scheme.
 //!
-//! - Outer `h × k` systematic-plus-parity binary QA code over `Poly128` (Algorithm 1 encoder)
+//! - Outer `h × k` systematic-plus-parity binary QA code over `Poly128`
 //!   with commit-phase `t = 2` OOD row tags (`|cm| = 32 + 32*h` bytes).
-//! - Protocol 1 (`eval`) and Protocol 3 (`batch_eval_independent`, `batch_eval_joint`):
+//! - Single-table (`eval`) and batch (`batch_eval_independent`, `batch_eval_joint`) opening:
 //!   initial linear combination, `a = log(h * 2^ceil(log B))` virtual row folds, dynamic Stage-1
 //!   RS commitment with joint OOD pre-locks, without-replacement outer column sampling, single
-//!   `mu_2`-round cubic spectral sumcheck, and handoff to Protocol 2 (`rs_beep`).
-//! - Definition 2.12 `Open` verifier for single-table and single-tree joint commitments.
+//!   `mu_2`-round cubic spectral sumcheck, and handoff to the inner rate-reducing RS IOPP (`rs_beep`).
+//! - Commitment `Open` verifier for single-table and single-tree joint commitments.
 
 mod commit;
 pub mod params;

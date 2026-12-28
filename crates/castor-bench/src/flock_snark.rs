@@ -1,13 +1,13 @@
-//! Table 4 & Figure 3: Unified Flock Boolean-R1CS PIOP (`SHA-256` and `BLAKE3` compression
-//! functions) + standalone Remark 5.5 Ring-Switching (`castor::protocols::ring_switch`) + pluggable dense
-//! `GF(2^128)` multilinear PCS backends (`Binius`, `Blaze`, `Ligerito`, `FRI-Binius`,
-//! `Castor ρ=1/2`, `Castor ρ=1/4`), plus the single-threaded scalar software `Native` baseline.
+//! Unified Flock Boolean-R1CS PIOP (`SHA-256` and `BLAKE3` compression functions) + standalone
+//! Ring-Switching (`castor::protocols::ring_switch`) + pluggable dense `GF(2^128)` multilinear
+//! PCS backends (`Binius`, `Blaze`, `Ligerito`, `FRI-Binius`, `Castor ρ=1/2`, `Castor ρ=1/4`),
+//! plus the single-threaded scalar software `Native` baseline.
 //!
-//! Aligns with manuscript §7.3:
+//! Configuration:
 //! - Full power-of-2 padded `BatchMajor` witness (`K_batch = 2^kappa` independent compressions).
 //! - 6-variable RS univariate-skip `Zerocheck` (`k_s = 6`, 0-bit PoW) + CSC `Lincheck` (0-bit PoW),
 //!   producing `p = 2` prefix-weighted claims (`ab`, `c`).
-//! - Standalone Remark 5.5 Ring-Switching (`2 * 127 + 2 * m + 1` field elements) reducing `p = 2`
+//! - Standalone Ring-Switching (`2 * 127 + 2 * m + 1` field elements) reducing `p = 2`
 //!   Boolean claims to ONE standard dense `Poly128` point evaluation `g~(r) = s'`.
 //! - Dense PCS share numerator counts ONLY `t_pcs_commit + t_pcs_eval` (strictly excluding
 //!   Ring-Switching!), while denominator `T_prove` includes `WitGen + Commit + Zerocheck +
@@ -54,7 +54,7 @@ use crate::{
     pcs::{CommittedHandle, DensePcs, PcsProofBlob},
 };
 
-/// Standard hash compression function workloads evaluated in Table 4 & Figure 3.
+/// Standard hash compression function workloads evaluated by the Flock SNARK benchmark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HashWorkload {
@@ -249,7 +249,7 @@ impl FlockSnarkProof {
         self.pcs_proof.pi_bytes
     }
 
-    /// Total SNARK proof size (bytes) including `|cm| + |PIOP| + |RingSwitch| + |pi|` (§7.3 Table 4).
+    /// Total SNARK proof size (bytes) including `|cm| + |PIOP| + |RingSwitch| + |pi|`.
     pub fn total_bytes(&self) -> usize {
         self.cm_bytes() + self.piop_bytes() + self.ring_switch_bytes() + self.pcs_pi_bytes()
     }
@@ -516,7 +516,7 @@ pub fn prove_flock_snark(
 
     let frontend_digest = sample_frontend_digest(&mut ch);
 
-    // 5. Extract the p = 2 prefix-weighted claims (ab, c) and run standalone Remark 5.5 Ring-Switching.
+    // 5. Extract the p = 2 prefix-weighted claims (ab, c) and run standalone Ring-Switching.
     let t_rs = Instant::now();
     let ab_pt = r1cs.ab_claim_point(lc_claim.r_inner_skip, &lc_claim.r_inner_rest, &x_ab.x_outer);
     let c_pt = r1cs.c_claim_point(SkipPoint::Phi8(zc_claim.z), &zc_claim.r_rest);
@@ -557,8 +557,8 @@ pub fn prove_flock_snark(
 
     let total_prove_ms =
         witgen_ms + pcs_commit_ms + zerocheck_ms + lincheck_ms + ring_switch_ms + pcs_eval_ms;
-    // Manuscript §7.3 Table 4 footnote: numerator counts ONLY dense PCS `Commit + Eval`
-    // (strictly excluding Ring-Switching); denominator is full `T_prove` (including Ring-Switching).
+    // Dense PCS share numerator counts ONLY dense PCS `Commit + Eval` (strictly excluding
+    // Ring-Switching); denominator is full `T_prove` (including Ring-Switching).
     let dense_pcs_share_pct = 100.0 * (pcs_commit_ms + pcs_eval_ms) / total_prove_ms;
 
     let timings = FlockSnarkTimings {

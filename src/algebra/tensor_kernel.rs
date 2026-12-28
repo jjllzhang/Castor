@@ -1,4 +1,4 @@
-//! Tensor kernels and L1-resident Algorithm-1 top-down selector table builder for QA transforms.
+//! Tensor kernels and L1-resident top-down selector table builder for QA transforms.
 
 use core::mem::MaybeUninit;
 
@@ -20,7 +20,7 @@ pub fn forward_kernel(output: &[F], input: &[F]) -> F {
         .product()
 }
 
-/// Multilinear extension of the inverse QA transform matrix `F^{-1} = (F_2^{-1})^{\otimes \mu_2}` (eq. 5.4).
+/// Multilinear extension of the inverse QA transform matrix `F^{-1} = (F_2^{-1})^{\otimes \mu_2}`.
 pub fn inverse_kernel(output: &[F], input: &[F]) -> F {
     assert_eq!(output.len(), input.len());
     output
@@ -140,7 +140,7 @@ fn add_scaled_inverse_kernels_batch(h0: &mut [F], points: &[&[F]], weights: &[F]
 /// in parallel, preserving the exact sampled order of `indices` (`tau^0, tau^1, ...`).
 ///
 /// Evaluates the high bits via `GF(4)` `popcnt` powers (0 field muls) and runs the low bits
-/// (`<= 2048` elems = 32 KiB L1-resident) with Algorithm 1 `transpose_inverse_transform`
+/// (`<= 2048` elems = 32 KiB L1-resident) with `transpose_inverse_transform`
 /// (pure XOR inner layers + 1 top `mul_omega` layer).
 pub(crate) fn selector_tables(
     log_cols: usize,
@@ -209,7 +209,7 @@ pub(crate) fn selector_tables(
     (tables, power)
 }
 
-/// Evaluate `H_1(point), ..., H_c(point)` in `O(q * log_cols)` using 4-bit windowed products (eq. 5.4).
+/// Evaluate `H_1(point), ..., H_c(point)` in `O(q * log_cols)` using 4-bit windowed products.
 pub(crate) fn selector_values(
     point: &[F],
     blocks: usize,

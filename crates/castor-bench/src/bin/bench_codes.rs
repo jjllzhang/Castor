@@ -1,4 +1,4 @@
-//! Table 3 benchmark binary: pure online binary-field linear-code matrix encoding over `Poly128`.
+//! Pure online binary-field linear-code matrix encoding benchmark over `Poly128`.
 //!
 //! Measures single-threaded (`1T`) and multi-threaded (default `32T`) encoding wall-clock time
 //! across `N in {2^20, 2^24, 2^28}` (default `h = 32` rows), excluding offline setup and Merkle
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Parser, Debug)]
 #[command(
     name = "bench_codes",
-    about = "Table 3: Binary-field linear code encoding microbenchmark"
+    about = "Binary-field linear code encoding microbenchmark"
 )]
 struct Args {
     /// Comma-separated log2(N) message sizes (default: 20,24,28).
@@ -221,9 +221,9 @@ fn main() {
         }
     }
 
-    // Print Table 3 Markdown summary (median representative values).
+    // Print Markdown summary (median representative values).
     println!(
-        "\n### Table 3 Summary (h = {}, GF(2^128), online matrix encoding median ms, iters={})\n",
+        "\n### Linear Code Encoding Summary (h = {}, GF(2^128), online matrix encoding median ms, iters={})\n",
         args.rows, args.iters
     );
     print!("| Scheme | Rate |");

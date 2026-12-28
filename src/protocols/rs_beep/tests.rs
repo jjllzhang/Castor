@@ -15,7 +15,7 @@ fn rate_reducing_presets_meet_100bit_rbr_across_n20_to_n30() {
     for preset in [
         InnerSchedulePreset::Balanced,
         InnerSchedulePreset::Fast,
-        InnerSchedulePreset::Thm53,
+        InnerSchedulePreset::Asymptotic,
         InnerSchedulePreset::FixedRate8,
     ] {
         for ell in [20usize, 24, 28, 30] {
@@ -133,6 +133,6 @@ fn run_roundtrip<H: HashSpec>(log_cols: usize, log_inv_rate: usize, preset: Inne
 fn rate_reducing_roundtrips_blake3_and_sha256() {
     run_roundtrip::<Blake3Hash>(11, 1, InnerSchedulePreset::Balanced);
     run_roundtrip::<Blake3Hash>(11, 2, InnerSchedulePreset::Fast);
-    run_roundtrip::<Sha256Hash>(10, 1, InnerSchedulePreset::Thm53);
+    run_roundtrip::<Sha256Hash>(10, 1, InnerSchedulePreset::Asymptotic);
     run_roundtrip::<Sha256Hash>(9, 2, InnerSchedulePreset::Balanced);
 }

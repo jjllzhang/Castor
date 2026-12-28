@@ -1,17 +1,17 @@
-//! Pure round-by-round (RBR) strict-Johnson proximity and soundness bounds (§4–§5).
+//! Pure round-by-round (RBR) strict-Johnson proximity and soundness bounds.
 //!
-//! Aligns with:
-//! - Theorem 4.1 eq. `(4.3)`: binary QA distance failure probability `eps_setup`.
-//! - Eq. `(5.1)`: strict Johnson inequality `(n - e)^2 > n(n - d)` and exact list bound `L`.
-//! - Theorem 5.1 eq. `(5.2)`: OOD uniqueness bound `eps_ood` (row OOD `t = 2` & full-table `t' = 2`).
-//! - Theorem 5.1 eq. `(5.3)`: virtual row folding correlated agreement bound `eps_fold` (`t_fold = 4`).
-//! - Theorem 5.2–5.4: outer without-replacement and inner independent with-replacement query
-//!   counts and aggregate round-by-round soundness budgets.
+//! Covers:
+//! - Finite-code binary QA distance failure probability `eps_setup`.
+//! - Strict integer Johnson inequality `(n - e)^2 > n(n - d)` and exact list bound `L`.
+//! - OOD uniqueness bound `eps_ood` (row OOD `t = 2` & full-table `t' = 2`).
+//! - Virtual row folding correlated agreement bound `eps_fold` (`t_fold = 4`).
+//! - Outer without-replacement and inner independent with-replacement query counts and
+//!   aggregate round-by-round soundness budgets.
 
 use super::{CastorError, JohnsonRadiusMode, PcsParams};
 use crate::protocols::rs_beep::{RsBeepBudget, RsBeepSchedule};
 
-/// Pure round-by-round (RBR) outer QA code proximity budget over `F_{2^128}` (Theorem 5.1 & 5.2).
+/// Pure round-by-round (RBR) outer QA code proximity budget over `F_{2^128}`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProximityBudget {
     log_rows: usize,
@@ -85,8 +85,8 @@ impl ProximityBudget {
             && self.outer_fold_tags == params.outer_fold_tags()
     }
 
-    /// Derive outer QA code parameters under the paper's pure RBR soundness criterion
-    /// (`t = 2`, `t_fold = 4`, strict Johnson eq. `(5.1)`, Theorem 5.1–5.2).
+    /// Derive outer QA code parameters under Castor's pure RBR strict-Johnson soundness criterion
+    /// (`t = 2`, `t_fold = 4`, `(n - e)^2 > n(n - d)`).
     pub fn derive(
         log_rows: usize,
         log_cols: usize,
@@ -274,7 +274,7 @@ where
     ))
 }
 
-/// Largest integer strict-Johnson radius `0 <= e < d` satisfying `(n - e)^2 > n * (n - d)` (§5.1).
+/// Largest integer strict-Johnson radius `0 <= e < d` satisfying `(n - e)^2 > n * (n - d)`.
 ///
 /// Closed form: `e = n - 1 - floor(sqrt(n * (n - d)))`.
 pub fn johnson_max_radius(length: usize, distance: usize) -> usize {
@@ -287,8 +287,7 @@ pub fn johnson_max_radius(length: usize, distance: usize) -> usize {
     e
 }
 
-/// Exact strict-Johnson list bound `L(n, d, e) = min(2n, floor(n(d-e) / ((n-e)^2 - n(n-d))))`
-/// from eq. `(5.1)`.
+/// Exact strict-Johnson list bound `L(n, d, e) = min(2n, floor(n(d-e) / ((n-e)^2 - n(n-d))))`.
 pub fn johnson_list_bound(
     length: usize,
     distance: usize,
@@ -318,7 +317,7 @@ pub fn johnson_list_bound(
     Ok(bound.max(1).min(usize::MAX as u128) as usize)
 }
 
-/// OOD uniqueness collision bound `-log2(binom(L, 2) * (var_bits / 2^128)^tags)` (Theorem 5.1 eq. 5.2).
+/// OOD uniqueness collision bound `-log2(binom(L, 2) * (var_bits / 2^128)^tags)`.
 pub fn ood_collision_bits(list_bound: usize, var_bits: usize, tags: usize) -> f64 {
     if list_bound <= 1 || var_bits == 0 {
         return f64::INFINITY;
@@ -332,7 +331,7 @@ pub fn ood_collision_bits(list_bound: usize, var_bits: usize, tags: usize) -> f6
     (-log2_err).max(0.0)
 }
 
-/// Virtual row folding correlated agreement round-1 error `-log2(eps_fold)` (Theorem 5.1 eq. 5.3).
+/// Virtual row folding correlated agreement round-1 error `-log2(eps_fold)`.
 pub fn fold_eps_bits(
     list_bound: usize,
     radius: usize,
@@ -359,7 +358,7 @@ pub fn fold_eps_bits(
 }
 
 /// Optimal RBR security bits across all three rounds of one virtual row folding step:
-/// - Round 1: `eps_fold(L, e, half_vars, fold_tags, theta)` (eq. 5.3)
+/// - Round 1: `eps_fold(L, e, half_vars, fold_tags, theta)`
 /// - Round 2: `theta + 2L / |F|`
 /// - Round 3: `L / |F|`
 ///
@@ -447,7 +446,7 @@ pub fn min_without_replacement_queries(length: usize, radius: usize, target_bits
     length
 }
 
-/// Exact independent (with-replacement) sampling error `-q * log2((n - w) / n)` (eq. 5.9).
+/// Exact independent (with-replacement) sampling error `-q * log2((n - w) / n)`.
 pub fn with_replacement_error_bits(length: usize, mismatches: usize, queries: usize) -> f64 {
     if queries == 0 || mismatches == 0 {
         return 0.0;
@@ -535,7 +534,7 @@ fn qa_max_certified_distance_witness(
     ))
 }
 
-/// Negative base-two log of the finite-code QA distance failure bound (Theorem 4.1 eq. 4.3).
+/// Negative base-two log of the finite-code binary QA distance failure bound.
 pub fn qa_distance_failure_bits(
     k: usize,
     rate: usize,
@@ -571,7 +570,7 @@ pub fn qa_distance_failure_bits(
     Ok(((ln_q_minus_one - log_numerator) / std::f64::consts::LN_2).max(0.0))
 }
 
-/// Complete pure round-by-round (RBR) security breakdown for Castor (Theorem 5.2–5.4).
+/// Complete pure round-by-round (RBR) security breakdown for Castor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CastorSecurityBudget {
     pub outer: ProximityBudget,
