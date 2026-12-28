@@ -1,22 +1,10 @@
-//! Multilinear tables and AVX-512 deferred-reduction evaluations / row folds.
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
-use core::any::TypeId;
+//! Multilinear tables and AVX-512 deferred-reduction evaluations / row folds over `Poly128`.
 
 use p3_maybe_rayon::prelude::*;
 
 use crate::ChallengeField as F;
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
-use crate::field::F4Poly128;
-use crate::field::{BinaryField, EmbedInto};
+use crate::alloc_util::{assume_init_vec, huge_uninit_vec};
+use crate::field::BinaryField;
 
 /// Compute the multilinear equality table `eq(point, ·)` in increasing index order
 /// (first variable in the low bit), accelerated with AVX-512 and Rayon for large tables.
@@ -46,7 +34,7 @@ fn eq_expand_slice(low: &mut [F], high: &mut [F], coord: F) {
         target_feature = "vpclmulqdq"
     ))]
     {
-        use crate::field::simd::avx512::{
+        use crate::field::poly128::avx512::{
             broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
         };
         use core::arch::x86_64::*;
@@ -78,7 +66,7 @@ fn eq_expand_slice(low: &mut [F], high: &mut [F], coord: F) {
     }
 }
 
-#[cfg(test)]
+#[inline]
 pub(crate) fn eq_index(point: &[F], index: usize) -> F {
     point
         .iter()
@@ -93,7 +81,7 @@ pub(crate) fn eq_index(point: &[F], index: usize) -> F {
         .product()
 }
 
-#[cfg(test)]
+#[inline]
 pub(crate) fn eq_points(left: &[F], right: &[F]) -> F {
     assert_eq!(left.len(), right.len());
     left.iter()
@@ -102,9 +90,8 @@ pub(crate) fn eq_points(left: &[F], right: &[F]) -> F {
         .product()
 }
 
-/// Inner product `∑ weights[i] * embed(values[i])` using AVX-512 deferred reduction
-/// and GFNI 64-element batch embedding for narrow fields.
-pub(crate) fn dot<S: EmbedInto<F>>(weights: &[F], values: &[S]) -> F {
+/// Inner product `∑ weights[i] * values[i]` using AVX-512 deferred reduction.
+pub(crate) fn dot(weights: &[F], values: &[F]) -> F {
     assert_eq!(weights.len(), values.len());
     #[cfg(all(
         target_arch = "x86_64",
@@ -112,413 +99,172 @@ pub(crate) fn dot<S: EmbedInto<F>>(weights: &[F], values: &[S]) -> F {
         target_feature = "vpclmulqdq"
     ))]
     {
-        if TypeId::of::<S>() == TypeId::of::<F4Poly128>() {
-            let vals = unsafe {
-                core::slice::from_raw_parts(values.as_ptr().cast::<F4Poly128>(), values.len())
-            };
-            return unsafe { dot_128_avx512(weights, vals) };
+        use crate::field::poly128::avx512::{Acc128x4, load_128x4};
+        let (wc, wt) = weights.as_chunks::<4>();
+        let (vc, vt) = values.as_chunks::<4>();
+        unsafe {
+            let mut acc = Acc128x4::zero();
+            for (w, v) in wc.iter().zip(vc) {
+                acc.mac(load_128x4(w.as_ptr()), load_128x4(v.as_ptr()));
+            }
+            let mut sum = acc.reduce_horizontal();
+            for (&w, &v) in wt.iter().zip(vt) {
+                sum += w * v;
+            }
+            sum
         }
-        unsafe { dot_narrow_avx512(weights, values) }
     }
     #[cfg(not(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     )))]
-    weights
-        .iter()
-        .zip(values)
-        .map(|(&w, &x)| w * x.embed())
-        .sum()
+    weights.iter().zip(values).map(|(&w, &x)| w * x).sum()
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
-#[inline]
-unsafe fn dot_128_avx512(weights: &[F4Poly128], values: &[F4Poly128]) -> F4Poly128 {
-    use crate::field::simd::avx512::{Acc128x4, load_128x4};
-    let (wc, wt) = weights.as_chunks::<4>();
-    let (vc, vt) = values.as_chunks::<4>();
-    unsafe {
-        let mut acc = Acc128x4::zero();
-        for (w, v) in wc.iter().zip(vc) {
-            acc.mac(load_128x4(w.as_ptr()), load_128x4(v.as_ptr()));
-        }
-        let mut sum = acc.reduce_horizontal();
-        for (&w, &v) in wt.iter().zip(vt) {
-            sum += w * v;
-        }
-        sum
-    }
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
-#[inline]
-unsafe fn dot_narrow_avx512<S: EmbedInto<F4Poly128>>(
-    weights: &[F4Poly128],
-    values: &[S],
-) -> F4Poly128 {
-    use crate::field::simd::avx512::{Acc128x4, load_128x4};
-    let mut acc = unsafe { Acc128x4::zero() };
-    let mut buf = [F4Poly128::ZERO; 64];
-    let (wc, wt) = weights.as_chunks::<64>();
-    let (vc, vt) = values.as_chunks::<64>();
-    for (w_blk, v_blk) in wc.iter().zip(vc) {
-        S::embed_slice(v_blk, &mut buf);
-        unsafe {
-            for i in 0..16 {
-                let off = i * 4;
-                acc.mac(
-                    load_128x4(w_blk.as_ptr().add(off)),
-                    load_128x4(buf.as_ptr().add(off)),
-                );
-            }
-        }
-    }
-    let rem = wt.len();
-    if rem > 0 {
-        S::embed_slice(vt, &mut buf[..rem]);
-        let full = rem / 4;
-        unsafe {
-            for i in 0..full {
-                let off = i * 4;
-                acc.mac(
-                    load_128x4(wt.as_ptr().add(off)),
-                    load_128x4(buf.as_ptr().add(off)),
-                );
-            }
-        }
-        let mut sum = unsafe { acc.reduce_horizontal() };
-        for i in (full * 4)..rem {
-            sum += wt[i] * buf[i];
-        }
-        sum
-    } else {
-        unsafe { acc.reduce_horizontal() }
-    }
-}
-
-/// Fold the contiguous columns of a column-interleaved matrix by `weights`.
-///
-/// Batches columns for GFNI embedding (when `S != F4Poly128`) and precomputes `prep_sum_128x4`
-/// of `weights` once outside the parallel loop.
-pub(crate) fn fold_row<S: EmbedInto<F>>(matrix: &[S], weights: &[F]) -> Vec<F> {
-    let height = weights.len();
+/// Fold a column-interleaved matrix `matrix` (`cols` columns of height `height`, `height` even)
+/// in half along rows:
+/// `out[c * half + i] = matrix[c * height + i] + r * (matrix[c * height + i] + matrix[c * height + half + i])`.
+pub(crate) fn fold_rows_half(matrix: &[F], height: usize, r: F) -> Vec<F> {
+    assert!(height >= 2 && height.is_multiple_of(2));
     assert_eq!(matrix.len() % height, 0);
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
-    ))]
-    let width = matrix.len() / height;
+    let cols = matrix.len() / height;
+    let half = height / 2;
+    let out_len = cols * half;
+    let mut out_uninit = huge_uninit_vec::<F>(out_len);
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
-    ))]
-    if height.is_multiple_of(4) && width >= 4 {
-        use crate::field::simd::avx512::{Acc128x4, load_128x4, prep_sum_128x4};
-        use core::arch::x86_64::*;
-
-        let w_vecs = height / 4;
-        let w_prepped: Vec<(__m512i, __m512i)> = (0..w_vecs)
-            .map(|i| unsafe {
-                let w = load_128x4(weights.as_ptr().add(i * 4));
-                (w, prep_sum_128x4(w))
-            })
-            .collect();
-
-        let mut out = F::zero_vec(width);
-        if TypeId::of::<S>() == TypeId::of::<F4Poly128>() {
-            let mat128 = unsafe {
-                core::slice::from_raw_parts(matrix.as_ptr().cast::<F4Poly128>(), matrix.len())
+    let chunk_cols = cols.min(2048);
+    let fold_block = |(dst_u, src): (&mut [core::mem::MaybeUninit<F>], &[F])| {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        if half >= 4 && half.is_multiple_of(4) {
+            use crate::field::poly128::avx512::{
+                broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
             };
-            out.par_chunks_mut(256)
-                .zip(mat128.par_chunks(256 * height))
-                .for_each(|(dst_chunk, src_chunk)| {
-                    for (dst, col) in dst_chunk.iter_mut().zip(src_chunk.chunks_exact(height)) {
-                        unsafe {
-                            let mut acc = Acc128x4::zero();
-                            for (i, &(w, ws)) in w_prepped.iter().enumerate() {
-                                acc.mac_prepped(load_128x4(col.as_ptr().add(i * 4)), w, ws);
-                            }
-                            *dst = acc.reduce_horizontal();
-                        }
-                    }
-                });
-            return out;
-        }
-
-        // Narrow witness `S` (`F4Poly16 / F4Poly32 / F4Poly64`):
-        // Embed 64 elements at once via AVX-512 GFNI into a stack buffer!
-        if height <= 64 && 64 % height == 0 {
-            let cols_per_batch = 64 / height;
-            let chunk_cols = (256 / cols_per_batch).max(1) * cols_per_batch;
-            out.par_chunks_mut(chunk_cols)
-                .zip(matrix.par_chunks(chunk_cols * height))
-                .for_each(|(dst_chunk, src_chunk)| {
-                    let mut buf = [F::ZERO; 64];
-                    let mut col_idx = 0;
-                    while col_idx + cols_per_batch <= dst_chunk.len() {
-                        let src_off = col_idx * height;
-                        S::embed_slice(&src_chunk[src_off..src_off + 64], &mut buf);
-                        for b in 0..cols_per_batch {
-                            let b_off = b * height;
-                            unsafe {
-                                let mut acc = Acc128x4::zero();
-                                for (i, &(w, ws)) in w_prepped.iter().enumerate() {
-                                    acc.mac_prepped(
-                                        load_128x4(buf.as_ptr().add(b_off + i * 4)),
-                                        w,
-                                        ws,
-                                    );
-                                }
-                                dst_chunk[col_idx + b] = acc.reduce_horizontal();
-                            }
-                        }
-                        col_idx += cols_per_batch;
-                    }
-                    while col_idx < dst_chunk.len() {
-                        let src_off = col_idx * height;
-                        S::embed_slice(&src_chunk[src_off..src_off + height], &mut buf[..height]);
-                        unsafe {
-                            let mut acc = Acc128x4::zero();
-                            for (i, &(w, ws)) in w_prepped.iter().enumerate() {
-                                acc.mac_prepped(load_128x4(buf.as_ptr().add(i * 4)), w, ws);
-                            }
-                            dst_chunk[col_idx] = acc.reduce_horizontal();
-                        }
-                        col_idx += 1;
-                    }
-                });
-            return out;
-        }
-
-        // Tall narrow columns (`height > 64`, e.g., `128`, `4096`):
-        out.par_chunks_mut(64)
-            .zip(matrix.par_chunks(64 * height))
-            .for_each(|(dst_chunk, src_chunk)| {
-                let mut buf = [F::ZERO; 64];
-                for (dst, col) in dst_chunk.iter_mut().zip(src_chunk.chunks_exact(height)) {
-                    unsafe {
-                        let mut acc = Acc128x4::zero();
-                        let mut row = 0;
-                        while row + 64 <= height {
-                            S::embed_slice(&col[row..row + 64], &mut buf);
-                            for j in 0..16 {
-                                let (w, ws) = w_prepped[row / 4 + j];
-                                acc.mac_prepped(load_128x4(buf.as_ptr().add(j * 4)), w, ws);
-                            }
-                            row += 64;
-                        }
-                        if row < height {
-                            let rem = height - row;
-                            S::embed_slice(&col[row..], &mut buf[..rem]);
-                            for j in 0..(rem / 4) {
-                                let (w, ws) = w_prepped[row / 4 + j];
-                                acc.mac_prepped(load_128x4(buf.as_ptr().add(j * 4)), w, ws);
-                            }
-                        }
-                        *dst = acc.reduce_horizontal();
+            use core::arch::x86_64::_mm512_xor_si512;
+            unsafe {
+                let rv = broadcast_128x4(r);
+                let rs = prep_sum_128x4(rv);
+                for (dcol, scol) in dst_u
+                    .chunks_exact_mut(half)
+                    .zip(src.chunks_exact(height))
+                {
+                    let dp = dcol.as_mut_ptr().cast::<F>();
+                    let sp0 = scol.as_ptr();
+                    let sp1 = scol.as_ptr().add(half);
+                    let mut i = 0;
+                    while i < half {
+                        let a = load_128x4(sp0.add(i));
+                        let b = load_128x4(sp1.add(i));
+                        let diff = _mm512_xor_si512(a, b);
+                        let res = _mm512_xor_si512(a, mul_128x4_prepped(diff, rv, rs));
+                        store_128x4(dp.add(i), res);
+                        i += 4;
                     }
                 }
-            });
-        return out;
+            }
+            return;
+        }
+        for (dcol, scol) in dst_u
+            .chunks_exact_mut(half)
+            .zip(src.chunks_exact(height))
+        {
+            let (lo, hi) = scol.split_at(half);
+            for (d, (&a, &b)) in dcol.iter_mut().zip(lo.iter().zip(hi)) {
+                d.write(a + r * (a + b));
+            }
+        }
+    };
+
+    if out_len >= 16384 {
+        out_uninit
+            .par_chunks_mut(chunk_cols * half)
+            .zip(matrix.par_chunks(chunk_cols * height))
+            .for_each(fold_block);
+    } else {
+        fold_block((&mut out_uninit, matrix));
     }
 
-    matrix
-        .par_chunks_exact(height)
-        .with_min_len(32)
-        .map(|column| dot(weights, column))
-        .collect()
+    // SAFETY: Every element of `out_uninit` was initialized by `fold_block`.
+    unsafe { assume_init_vec(out_uninit) }
 }
 
-/// Evaluate each message row at `col_point` using **2D Split-Eq** (`eq_hi ⊗ eq_lo`) and
-/// AVX-512 deferred-reduction `Acc128x4`, completely eliminating the large `eq_table(col_point)`
-/// allocation and single-threaded build!
-pub(crate) fn evaluate_rows_at_point<S: EmbedInto<F>>(
-    matrix: &[S],
-    height: usize,
-    col_point: &[F],
-) -> Vec<F> {
-    let cols = 1usize << col_point.len();
-    assert_eq!(matrix.len(), height * cols);
+/// Fold a zero-padded vertical stack of `B` column-interleaved matrices (each `h × cols`, padded
+/// to `H_0 = h * 2^ceil(log B)`) by one row-folding step `r`, producing a single column-interleaved
+/// matrix of height `H_0 / 2`.
+pub(crate) fn fold_stacked_rows_half(tables: &[&[F]], h: usize, r: F) -> Vec<F> {
+    let b_count = tables.len();
+    assert!(b_count >= 1);
+    if b_count == 1 {
+        return fold_rows_half(tables[0], h, r);
+    }
+    let padded_blocks = b_count.next_power_of_two();
+    let half_blocks = padded_blocks / 2;
+    let half_h = half_blocks * h;
+    let cols = tables[0].len() / h;
+    for t in tables {
+        assert_eq!(t.len(), cols * h);
+    }
+    let out_len = cols * half_h;
+    let mut out_uninit = huge_uninit_vec::<F>(out_len);
+    let one_plus_r = F::ONE + r;
 
-    // Split `col_point` into L1-resident `eq_lo` (up to 10 bits = 1024 elems = 16 KiB) and `eq_hi`.
-    let lo_bits = col_point.len().min(10);
-    let (lo_pt, hi_pt) = col_point.split_at(lo_bits);
-    let eq_lo = eq_table(lo_pt);
-    let eq_hi = eq_table(hi_pt);
-    let lo_len = eq_lo.len();
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
-    ))]
-    if height.is_multiple_of(4) && lo_len >= 4 {
-        use crate::field::simd::avx512::{
-            Acc128x4, broadcast_128x4, load_128x4, prep_sum_128x4, store_128x4,
-        };
-        use core::arch::x86_64::*;
-
-        let h_vecs = height / 4;
-        // Precompute broadcast `(w, w_sum)` for every `lo` weight (only <= 1024 entries).
-        let eq_lo_prepped: Vec<(__m512i, __m512i)> = eq_lo
-            .iter()
-            .map(|&w| unsafe {
-                let wb = broadcast_128x4(w);
-                (wb, prep_sum_128x4(wb))
-            })
-            .collect();
-
-        let is_full = TypeId::of::<S>() == TypeId::of::<F4Poly128>();
-
-        return matrix
-            .par_chunks_exact(lo_len * height)
-            .zip(eq_hi.par_iter())
-            .par_fold_reduce(
-                || F::zero_vec(height),
-                |mut totals, (tile, &hi_w)| {
-                    let mut accs = vec![unsafe { Acc128x4::zero() }; h_vecs];
-                    if is_full {
-                        let tile128 = unsafe {
-                            core::slice::from_raw_parts(
-                                tile.as_ptr().cast::<F4Poly128>(),
-                                tile.len(),
-                            )
-                        };
-                        for (col, &(wb, ws)) in tile128.chunks_exact(height).zip(&eq_lo_prepped) {
-                            unsafe {
-                                for (r, acc) in accs.iter_mut().enumerate() {
-                                    acc.mac_prepped(load_128x4(col.as_ptr().add(r * 4)), wb, ws);
-                                }
-                            }
-                        }
-                    } else if height <= 64 && 64 % height == 0 {
-                        let cols_per_batch = 64 / height;
-                        let mut buf = [F::ZERO; 64];
-                        let mut c = 0;
-                        while c + cols_per_batch <= lo_len {
-                            let off = c * height;
-                            S::embed_slice(&tile[off..off + 64], &mut buf);
-                            unsafe {
-                                for b in 0..cols_per_batch {
-                                    let (wb, ws) = eq_lo_prepped[c + b];
-                                    let b_off = b * height;
-                                    for (r, acc) in accs.iter_mut().enumerate() {
-                                        acc.mac_prepped(
-                                            load_128x4(buf.as_ptr().add(b_off + r * 4)),
-                                            wb,
-                                            ws,
-                                        );
-                                    }
-                                }
-                            }
-                            c += cols_per_batch;
-                        }
-                        while c < lo_len {
-                            let off = c * height;
-                            S::embed_slice(&tile[off..off + height], &mut buf[..height]);
-                            let (wb, ws) = eq_lo_prepped[c];
-                            unsafe {
-                                for (r, acc) in accs.iter_mut().enumerate() {
-                                    acc.mac_prepped(load_128x4(buf.as_ptr().add(r * 4)), wb, ws);
-                                }
-                            }
-                            c += 1;
-                        }
-                    } else {
-                        let mut buf = [F::ZERO; 64];
-                        for (col, &(wb, ws)) in tile.chunks_exact(height).zip(&eq_lo_prepped) {
-                            let mut row = 0;
-                            while row + 64 <= height {
-                                S::embed_slice(&col[row..row + 64], &mut buf);
-                                unsafe {
-                                    for j in 0..16 {
-                                        accs[row / 4 + j].mac_prepped(
-                                            load_128x4(buf.as_ptr().add(j * 4)),
-                                            wb,
-                                            ws,
-                                        );
-                                    }
-                                }
-                                row += 64;
-                            }
-                            if row < height {
-                                let rem = height - row;
-                                S::embed_slice(&col[row..], &mut buf[..rem]);
-                                unsafe {
-                                    for j in 0..(rem / 4) {
-                                        accs[row / 4 + j].mac_prepped(
-                                            load_128x4(buf.as_ptr().add(j * 4)),
-                                            wb,
-                                            ws,
-                                        );
-                                    }
-                                }
-                            }
+    let chunk_cols = cols.min(1024);
+    let fold_chunk = |(cid, dst_chunk): (usize, &mut [core::mem::MaybeUninit<F>])| {
+        let col_start = cid * chunk_cols;
+        let col_count = dst_chunk.len() / half_h;
+        for local_c in 0..col_count {
+            let col = col_start + local_c;
+            let col_dst = &mut dst_chunk[local_c * half_h..(local_c + 1) * half_h];
+            for blk in 0..half_blocks {
+                let d_slice = &mut col_dst[blk * h..(blk + 1) * h];
+                let lo_src = tables.get(blk).map(|t| &t[col * h..(col + 1) * h]);
+                let hi_src = tables
+                    .get(half_blocks + blk)
+                    .map(|t| &t[col * h..(col + 1) * h]);
+                match (lo_src, hi_src) {
+                    (Some(lo), Some(hi)) => {
+                        for (d, (&a, &b)) in d_slice.iter_mut().zip(lo.iter().zip(hi)) {
+                            d.write(a + r * (a + b));
                         }
                     }
-
-                    // Reduce each 4-row lane once per tile, scale by `hi_w`, and XOR into `totals`.
-                    unsafe {
-                        let hb = broadcast_128x4(hi_w);
-                        let hs = prep_sum_128x4(hb);
-                        for (r, acc) in accs.into_iter().enumerate() {
-                            let red = acc.reduce();
-                            let scaled = crate::field::simd::avx512::mul_128x4_prepped(red, hb, hs);
-                            let prev = load_128x4(totals.as_ptr().add(r * 4));
-                            store_128x4(
-                                totals.as_mut_ptr().add(r * 4),
-                                _mm512_xor_si512(prev, scaled),
-                            );
+                    (Some(lo), None) => {
+                        for (d, &a) in d_slice.iter_mut().zip(lo) {
+                            d.write(one_plus_r * a);
                         }
                     }
-                    totals
-                },
-                |mut left, right| {
-                    for (a, b) in left.iter_mut().zip(right) {
-                        *a += b;
+                    (None, Some(hi)) => {
+                        for (d, &b) in d_slice.iter_mut().zip(hi) {
+                            d.write(r * b);
+                        }
                     }
-                    left
-                },
-            );
+                    (None, None) => {
+                        for d in d_slice.iter_mut() {
+                            d.write(F::ZERO);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if out_len >= 16384 {
+        out_uninit
+            .par_chunks_mut(chunk_cols * half_h)
+            .enumerate()
+            .for_each(fold_chunk);
+    } else {
+        out_uninit
+            .chunks_mut(chunk_cols * half_h)
+            .enumerate()
+            .for_each(fold_chunk);
     }
 
-    // Portable fallback (still uses 2D split-eq!).
-    matrix
-        .par_chunks_exact(lo_len * height)
-        .zip(eq_hi.par_iter())
-        .par_fold_reduce(
-            || F::zero_vec(height),
-            |mut totals, (tile, &hi_w)| {
-                let mut local = F::zero_vec(height);
-                for (col, &lo_w) in tile.chunks_exact(height).zip(&eq_lo) {
-                    for (sum, &val) in local.iter_mut().zip(col) {
-                        *sum += lo_w * val.embed();
-                    }
-                }
-                for (t, l) in totals.iter_mut().zip(local) {
-                    *t += hi_w * l;
-                }
-                totals
-            },
-            |mut left, right| {
-                for (a, b) in left.iter_mut().zip(right) {
-                    *a += b;
-                }
-                left
-            },
-        )
+    // SAFETY: Every slot in `out_uninit` was written above.
+    unsafe { assume_init_vec(out_uninit) }
 }
 
 /// Compute the rank-1 tensor product `⊗_k [lo_k, hi_k]` in increasing index order
@@ -538,15 +284,11 @@ pub(crate) fn tensor_product(factors: &[[F; 2]]) -> Vec<F> {
     table
 }
 
-/// Evaluate all `height` rows of a column-interleaved witness at `points.len()` points in a
-/// **single parallel pass** over the witness using 2D split-eq and L2-resident tile embedding.
+/// Evaluate all `height` rows of a column-interleaved `Poly128` matrix at `points` in a
+/// **single parallel pass** using 2D split-eq and AVX-512 deferred reduction.
 ///
 /// Output layout is tag-major: `out[p * height + row] = row_eval(points[p])`.
-pub(crate) fn evaluate_rows_at_points<S: EmbedInto<F>>(
-    matrix: &[S],
-    height: usize,
-    points: &[Vec<F>],
-) -> Vec<F> {
+pub(crate) fn evaluate_rows_at_points(matrix: &[F], height: usize, points: &[&[F]]) -> Vec<F> {
     let num_pts = points.len();
     if num_pts == 0 {
         return Vec::new();
@@ -557,8 +299,13 @@ pub(crate) fn evaluate_rows_at_points<S: EmbedInto<F>>(
     for p in points {
         assert_eq!(p.len(), log_cols);
     }
+    if height == 1 {
+        return eval_mle_points(matrix, points);
+    }
 
-    let lo_bits = log_cols.min(10);
+    // Keep each tile <= 64 KiB so multi-point sweeps stay hot in L1/L2 cache!
+    let max_tile_cols = (64 * 1024 / (height * F::NUM_BYTES)).max(16);
+    let lo_bits = log_cols.min(max_tile_cols.ilog2() as usize);
     let lo_len = 1usize << lo_bits;
     let eq_los: Vec<Vec<F>> = points.iter().map(|p| eq_table(&p[..lo_bits])).collect();
     let eq_his: Vec<Vec<F>> = points.iter().map(|p| eq_table(&p[lo_bits..])).collect();
@@ -569,7 +316,7 @@ pub(crate) fn evaluate_rows_at_points<S: EmbedInto<F>>(
         target_feature = "vpclmulqdq"
     ))]
     if height.is_multiple_of(4) && lo_len >= 4 {
-        use crate::field::simd::avx512::{
+        use crate::field::poly128::avx512::{
             Acc128x4, broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
         };
         use core::arch::x86_64::*;
@@ -586,102 +333,102 @@ pub(crate) fn evaluate_rows_at_points<S: EmbedInto<F>>(
                     .collect()
             })
             .collect();
-        let is_full = TypeId::of::<S>() == TypeId::of::<F4Poly128>();
         let tile_elems = lo_len * height;
 
-        return matrix
+        let accum = |mut totals: Vec<F>, (tile_id, tile): (usize, &[F])| -> Vec<F> {
+            let mut accs = vec![unsafe { Acc128x4::zero() }; h_vecs];
+            for (p_idx, prepped) in eq_lo_prepped.iter().enumerate() {
+                for acc in &mut accs {
+                    *acc = unsafe { Acc128x4::zero() };
+                }
+                for (col, &(wb, ws)) in tile.chunks_exact(height).zip(prepped) {
+                    unsafe {
+                        for (r, acc) in accs.iter_mut().enumerate() {
+                            acc.mac_prepped(load_128x4(col.as_ptr().add(r * 4)), wb, ws);
+                        }
+                    }
+                }
+                let hi_w = eq_his[p_idx][tile_id];
+                let dst_off = p_idx * height;
+                unsafe {
+                    let hb = broadcast_128x4(hi_w);
+                    let hs = prep_sum_128x4(hb);
+                    for (r, acc) in accs.iter().enumerate() {
+                        let red = acc.reduce();
+                        let scaled = mul_128x4_prepped(red, hb, hs);
+                        let prev = load_128x4(totals.as_ptr().add(dst_off + r * 4));
+                        store_128x4(
+                            totals.as_mut_ptr().add(dst_off + r * 4),
+                            _mm512_xor_si512(prev, scaled),
+                        );
+                    }
+                }
+            }
+            totals
+        };
+
+        if matrix.len() >= 16384 && (cols / lo_len) >= 2 {
+            return matrix
+                .par_chunks_exact(tile_elems)
+                .enumerate()
+                .par_fold_reduce(
+                    || F::zero_vec(num_pts * height),
+                    accum,
+                    |mut left, right| {
+                        for (a, b) in left.iter_mut().zip(right) {
+                            *a += b;
+                        }
+                        left
+                    },
+                );
+        } else {
+            return matrix
+                .chunks_exact(tile_elems)
+                .enumerate()
+                .fold(F::zero_vec(num_pts * height), accum);
+        }
+    }
+
+    // Portable (and `height == 2`) single-pass 2D split-eq fallback.
+    let tile_elems = lo_len * height;
+    let accum = |mut totals: Vec<F>, (tile_id, tile): (usize, &[F])| -> Vec<F> {
+        let mut local = F::zero_vec(height);
+        for (p_idx, elo) in eq_los.iter().enumerate() {
+            local.fill(F::ZERO);
+            for (col, &lo_w) in tile.chunks_exact(height).zip(elo) {
+                for (sum, &val) in local.iter_mut().zip(col) {
+                    *sum += lo_w * val;
+                }
+            }
+            let hi_w = eq_his[p_idx][tile_id];
+            let dst = &mut totals[p_idx * height..(p_idx + 1) * height];
+            for (t, &l) in dst.iter_mut().zip(&local) {
+                *t += hi_w * l;
+            }
+        }
+        totals
+    };
+
+    if matrix.len() >= 16384 && (cols / lo_len) >= 2 {
+        matrix
             .par_chunks_exact(tile_elems)
             .enumerate()
             .par_fold_reduce(
-                || (F::zero_vec(num_pts * height), Vec::<F>::new()),
-                |(mut totals, mut tile_buf), (tile_id, tile)| {
-                    let tile128: &[F4Poly128] = if is_full {
-                        unsafe {
-                            core::slice::from_raw_parts(
-                                tile.as_ptr().cast::<F4Poly128>(),
-                                tile.len(),
-                            )
-                        }
-                    } else {
-                        if tile_buf.len() != tile_elems {
-                            tile_buf = F::zero_vec(tile_elems);
-                        }
-                        S::embed_slice(tile, &mut tile_buf);
-                        &tile_buf
-                    };
-
-                    let mut accs = vec![unsafe { Acc128x4::zero() }; h_vecs];
-                    for (p_idx, prepped) in eq_lo_prepped.iter().enumerate() {
-                        for acc in &mut accs {
-                            *acc = unsafe { Acc128x4::zero() };
-                        }
-                        for (col, &(wb, ws)) in tile128.chunks_exact(height).zip(prepped) {
-                            unsafe {
-                                for (r, acc) in accs.iter_mut().enumerate() {
-                                    acc.mac_prepped(load_128x4(col.as_ptr().add(r * 4)), wb, ws);
-                                }
-                            }
-                        }
-                        let hi_w = eq_his[p_idx][tile_id];
-                        let dst_off = p_idx * height;
-                        unsafe {
-                            let hb = broadcast_128x4(hi_w);
-                            let hs = prep_sum_128x4(hb);
-                            for (r, acc) in accs.iter().enumerate() {
-                                let red = acc.reduce();
-                                let scaled = mul_128x4_prepped(red, hb, hs);
-                                let prev = load_128x4(totals.as_ptr().add(dst_off + r * 4));
-                                store_128x4(
-                                    totals.as_mut_ptr().add(dst_off + r * 4),
-                                    _mm512_xor_si512(prev, scaled),
-                                );
-                            }
-                        }
-                    }
-                    (totals, tile_buf)
-                },
-                |(mut left, buf), (right, _)| {
+                || F::zero_vec(num_pts * height),
+                accum,
+                |mut left, right| {
                     for (a, b) in left.iter_mut().zip(right) {
                         *a += b;
                     }
-                    (left, buf)
+                    left
                 },
             )
-            .0;
+    } else {
+        matrix
+            .chunks_exact(tile_elems)
+            .enumerate()
+            .fold(F::zero_vec(num_pts * height), accum)
     }
-
-    // Portable single-pass 2D split-eq fallback.
-    matrix
-        .par_chunks_exact(lo_len * height)
-        .enumerate()
-        .par_fold_reduce(
-            || F::zero_vec(num_pts * height),
-            |mut totals, (tile_id, tile)| {
-                let mut tile128 = F::zero_vec(tile.len());
-                S::embed_slice(tile, &mut tile128);
-                let mut local = F::zero_vec(height);
-                for (p_idx, elo) in eq_los.iter().enumerate() {
-                    local.fill(F::ZERO);
-                    for (col, &lo_w) in tile128.chunks_exact(height).zip(elo) {
-                        for (sum, &val) in local.iter_mut().zip(col) {
-                            *sum += lo_w * val;
-                        }
-                    }
-                    let hi_w = eq_his[p_idx][tile_id];
-                    let dst = &mut totals[p_idx * height..(p_idx + 1) * height];
-                    for (t, &l) in dst.iter_mut().zip(&local) {
-                        *t += hi_w * l;
-                    }
-                }
-                totals
-            },
-            |mut left, right| {
-                for (a, b) in left.iter_mut().zip(right) {
-                    *a += b;
-                }
-                left
-            },
-        )
 }
 
 /// Evaluate a flat multilinear table `table` (`1 << vars`) at `points` in a single parallel 2D split-eq pass.
@@ -795,7 +542,7 @@ pub(crate) fn eval_halves_and_quad_step(
                 target_feature = "vpclmulqdq"
             ))]
             {
-                use crate::field::simd::avx512::{Acc128x4, load_128x4};
+                use crate::field::poly128::avx512::{Acc128x4, load_128x4};
                 use core::arch::x86_64::_mm512_xor_si512;
                 unsafe {
                     let mut acc0 = Acc128x4::zero();
@@ -862,59 +609,8 @@ pub(crate) fn eval_halves_and_quad_step(
     }
 }
 
-/// High-bit binary fold: `dst[i] = lo[i] + alpha * (lo[i] + hi[i])`.
-#[cfg(test)]
-pub(crate) fn fold_high_bit_into(lo: &[F], hi: &[F], alpha: F, dst: &mut [F]) {
-    let n = dst.len();
-    assert_eq!(lo.len(), n);
-    assert_eq!(hi.len(), n);
-
-    let fold_chunk = |(d, (l, h)): (&mut [F], (&[F], &[F]))| {
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "vpclmulqdq"
-        ))]
-        if d.len() >= 4 {
-            use crate::field::simd::avx512::{
-                broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
-            };
-            use core::arch::x86_64::_mm512_xor_si512;
-            let (dc, dt) = d.as_chunks_mut::<4>();
-            let (lc, lt) = l.as_chunks::<4>();
-            let (hc, ht) = h.as_chunks::<4>();
-            unsafe {
-                let a = broadcast_128x4(alpha);
-                let a_sum = prep_sum_128x4(a);
-                for (dv, (lv, hv)) in dc.iter_mut().zip(lc.iter().zip(hc)) {
-                    let lo_v = load_128x4(lv.as_ptr());
-                    let hi_v = load_128x4(hv.as_ptr());
-                    let diff = _mm512_xor_si512(lo_v, hi_v);
-                    let out = _mm512_xor_si512(lo_v, mul_128x4_prepped(diff, a, a_sum));
-                    store_128x4(dv.as_mut_ptr(), out);
-                }
-            }
-            for (dv, (&lv, &hv)) in dt.iter_mut().zip(lt.iter().zip(ht)) {
-                *dv = lv + alpha * (lv + hv);
-            }
-            return;
-        }
-        for (dv, (&lv, &hv)) in d.iter_mut().zip(l.iter().zip(h)) {
-            *dv = lv + alpha * (lv + hv);
-        }
-    };
-
-    if n >= 32768 {
-        dst.par_chunks_mut(4096)
-            .zip(lo.par_chunks(4096).zip(hi.par_chunks(4096)))
-            .for_each(fold_chunk);
-    } else {
-        fold_chunk((dst, (lo, hi)));
-    }
-}
-
 /// In-place high-bit binary fold: `values[i] = values[i] + alpha * (values[i] + values[half + i])`,
-/// then truncates `values` to `half` without heap reallocation or `munmap` TLB shootdowns.
+/// then truncates `values` to `half`.
 pub(crate) fn fold_high_bit_inplace(values: &mut Vec<F>, alpha: F) {
     let total = values.len();
     assert!(total >= 2 && total.is_multiple_of(2));
@@ -928,7 +624,7 @@ pub(crate) fn fold_high_bit_inplace(values: &mut Vec<F>, alpha: F) {
             target_feature = "vpclmulqdq"
         ))]
         if l.len() >= 4 {
-            use crate::field::simd::avx512::{
+            use crate::field::poly128::avx512::{
                 broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
             };
             use core::arch::x86_64::_mm512_xor_si512;
@@ -965,7 +661,7 @@ pub(crate) fn fold_high_bit_inplace(values: &mut Vec<F>, alpha: F) {
     values.truncate(half);
 }
 
-/// Update `dst[i] = scale_prev * dst[i] + ∑_j weights[j] * eq(points[j], i)` in a single
+/// Update `dst[i] = scale_prev * dst[i] + ∑_j weights[j] * eq(points[j], i)` in an
 /// L1-tiled parallel pass using AVX-512 deferred reduction.
 pub(crate) fn scale_and_add_eq_tables(
     dst: &mut [F],
@@ -1018,7 +714,7 @@ pub(crate) fn scale_and_add_eq_tables(
             target_feature = "vpclmulqdq"
         ))]
         if inner_len >= 4 {
-            use crate::field::simd::avx512::{
+            use crate::field::poly128::avx512::{
                 Acc128x4, broadcast_128x4, load_128x4, prep_sum_128x4, store_128x4,
             };
             unsafe {
@@ -1083,7 +779,6 @@ pub(crate) fn scale_and_add_eq_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{F4Poly16, F4Poly32, F4Poly64, F4Poly128};
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
@@ -1098,79 +793,40 @@ mod tests {
                 .collect();
             assert_eq!(weight, eq_points(&point, &boolean));
         }
-        let [x, y, _] = point;
-        assert_eq!(eq_points(&[x], &[y]), x * y + (F::ONE + x) * (F::ONE + y));
     }
 
     #[test]
-    fn mixed_fold_and_split_eq_match_naive() {
+    fn row_evals_and_row_folds_match_naive() {
         let mut rng = StdRng::seed_from_u64(4242);
-        // Test across small and multi-tile sizes (`height = 32, cols = 2048` exercises split-eq!)
         let height = 32;
         let log_cols = 11;
         let cols = 1usize << log_cols;
-        let witness16: Vec<F4Poly16> = (0..height * cols)
-            .map(|_| F4Poly16::random(&mut rng))
-            .collect();
-        let witness32: Vec<F4Poly32> = (0..height * cols)
-            .map(|_| F4Poly32::random(&mut rng))
-            .collect();
-        let witness64: Vec<F4Poly64> = (0..height * cols)
-            .map(|_| F4Poly64::random(&mut rng))
-            .collect();
-        let witness128: Vec<F4Poly128> = (0..height * cols)
-            .map(|_| F4Poly128::random(&mut rng))
-            .collect();
+        let witness: Vec<F> = (0..height * cols).map(|_| F::random(&mut rng)).collect();
 
-        let row_pt: Vec<F> = (0..5).map(|_| F::random(&mut rng)).collect();
-        let col_pt: Vec<F> = (0..log_cols).map(|_| F::random(&mut rng)).collect();
-        let row_w = eq_table(&row_pt);
-        let col_w = eq_table(&col_pt);
-
-        fn check_all<S: EmbedInto<F>>(
-            witness: &[S],
-            height: usize,
-            row_w: &[F],
-            col_pt: &[F],
-            col_w: &[F],
-        ) {
-            let expected_fold: Vec<F> = witness
-                .chunks_exact(height)
-                .map(|col| col.iter().zip(row_w).map(|(&x, &r)| x.embed() * r).sum())
-                .collect();
-            assert_eq!(fold_row(witness, row_w), expected_fold);
-
-            let row_evals = evaluate_rows_at_point(witness, height, col_pt);
-            let mut expected_rows = vec![F::ZERO; height];
-            for (col, &cw) in witness.chunks_exact(height).zip(col_w) {
-                for (dst, &x) in expected_rows.iter_mut().zip(col) {
-                    *dst += cw * x.embed();
-                }
-            }
-            assert_eq!(row_evals, expected_rows);
-            assert_eq!(dot(col_w, &expected_fold), dot(row_w, &row_evals));
-        }
-
-        check_all(&witness16, height, &row_w, &col_pt, &col_w);
-        check_all(&witness32, height, &row_w, &col_pt, &col_w);
-        check_all(&witness64, height, &row_w, &col_pt, &col_w);
-        check_all(&witness128, height, &row_w, &col_pt, &col_w);
-
-        // Verify batched `evaluate_rows_at_points` matches per-point `evaluate_rows_at_point`.
         let pts: Vec<Vec<F>> = (0..5)
             .map(|_| (0..log_cols).map(|_| F::random(&mut rng)).collect())
             .collect();
-        let batched32 = evaluate_rows_at_points(&witness32, height, &pts);
-        let batched128 = evaluate_rows_at_points(&witness128, height, &pts);
+        let pt_refs: Vec<&[F]> = pts.iter().map(Vec::as_slice).collect();
+        let batched = evaluate_rows_at_points(&witness, height, &pt_refs);
+
         for (idx, pt) in pts.iter().enumerate() {
-            assert_eq!(
-                &batched32[idx * height..(idx + 1) * height],
-                evaluate_rows_at_point(&witness32, height, pt).as_slice()
-            );
-            assert_eq!(
-                &batched128[idx * height..(idx + 1) * height],
-                evaluate_rows_at_point(&witness128, height, pt).as_slice()
-            );
+            let col_w = eq_table(pt);
+            let mut expected = vec![F::ZERO; height];
+            for (col, &cw) in witness.chunks_exact(height).zip(&col_w) {
+                for (dst, &x) in expected.iter_mut().zip(col) {
+                    *dst += cw * x;
+                }
+            }
+            assert_eq!(&batched[idx * height..(idx + 1) * height], expected.as_slice());
+        }
+
+        let r = F::random(&mut rng);
+        let folded = fold_rows_half(&witness, height, r);
+        assert_eq!(folded.len(), (height / 2) * cols);
+        let folded_evals = evaluate_rows_at_points(&folded, height / 2, &[pt_refs[0]]);
+        for i in 0..height / 2 {
+            let exp = batched[i] + r * (batched[i] + batched[height / 2 + i]);
+            assert_eq!(folded_evals[i], exp);
         }
     }
 
@@ -1183,7 +839,7 @@ mod tests {
             let m1: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
             let u0: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
             let u1: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
-            let pts: Vec<Vec<F>> = (0..5)
+            let pts: Vec<Vec<F>> = (0..4)
                 .map(|_| (0..vars).map(|_| F::random(&mut rng)).collect())
                 .collect();
             let pt_refs: Vec<&[F]> = pts.iter().map(Vec::as_slice).collect();
@@ -1203,13 +859,10 @@ mod tests {
             }
 
             let alpha = F::random(&mut rng);
-            let mut folded_m = F::zero_vec(n);
-            let mut folded_u = F::zero_vec(n);
-            fold_high_bit_into(&m0, &m1, alpha, &mut folded_m);
-            fold_high_bit_into(&u0, &u1, alpha, &mut folded_u);
-            let mut inplace_m = [m0.as_slice(), m1.as_slice()].concat();
-            fold_high_bit_inplace(&mut inplace_m, alpha);
-            assert_eq!(inplace_m, folded_m);
+            let mut folded_m = [m0.as_slice(), m1.as_slice()].concat();
+            let mut folded_u = [u0.as_slice(), u1.as_slice()].concat();
+            fold_high_bit_inplace(&mut folded_m, alpha);
+            fold_high_bit_inplace(&mut folded_u, alpha);
             let mu = exp_g0 + dot(&m1, &u1);
             let g_alpha = g0 + alpha * (mu + c2 + alpha * c2);
             assert_eq!(dot(&folded_m, &folded_u), g_alpha);

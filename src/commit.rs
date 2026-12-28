@@ -1,23 +1,28 @@
-//! Column-interleaved QA outer commitment with natural-order Merkle trees and commit-phase BEEP tags.
+//! Outer binary QA commitment (single-table and single-tree joint mode), commit-phase OOD
+//! derivation `H_ood` / `H_ood^joint`, and `Open` verification (Definition 2.12, §5.3–§5.4).
 
 use std::time::Instant;
 
+use p3_maybe_rayon::prelude::*;
 use rand::Rng;
 
-use crate::alloc_util::AlignedBuf;
-use crate::field::{BinaryField, EmbedInto};
-use crate::merkle::{MainOpening, MerkleTree, update_fields, verify_split, write_fields};
+use crate::alloc_util::{AlignedBuf, assume_init_vec, huge_uninit_vec};
+use crate::field::BinaryField;
+use crate::hash::{Blake3Hash, Digest, HashSpec, StreamingHasher, TreeDomain};
+use crate::merkle::{MainOpening, MerkleTree, verify_main, write_fields};
 use crate::poly::evaluate_rows_at_points;
 use crate::qa_encode::QaEncoder;
-use crate::{CastorError, ChallengeField as F, CommitTimings, Digest, PcsParams, Transcript};
+use crate::transcript::{derive_joint_ood_points, derive_ood_points};
+use crate::{CastorError, ChallengeField as F, CommitTimings, PcsParams};
 
-/// Outer QA commitment produced at `Commit` time: Merkle root plus flat outer row evaluation tags `B_0`.
+/// Single-table outer QA commitment `cm = (rt, U)` (§5.3).
 ///
-/// Reused across multiple openings of the same committed polynomial without recomputing or retransmitting `B_0`.
+/// With default `t = 2` commit-phase OOD row points, `size_bytes() = 32 + 32 * h`
+/// (`1,056 B` at `h = 32`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CastorCommitment {
     pub root: Digest,
-    /// Tag-major matrix `B_0` of length `u * m`: tag `ell` across all `m` rows sits at `[ell*m..(ell+1)*m]`.
+    /// Tag-major matrix `U = M P` of length `t * h`: tag `l` across all `h` rows is `[l*h..(l+1)*h]`.
     pub row_tags: Vec<F>,
 }
 
@@ -38,58 +43,100 @@ impl CastorCommitment {
     }
 }
 
+/// Single-tree joint commitment `cm_joint = (rt, U_1, ..., U_B)` for `B` polynomials (§5.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JointCommitment {
+    pub root: Digest,
+    pub num_tables: usize,
+    /// Per-table tag-major matrices `U_b` (each of length `t * h`).
+    pub row_tags: Vec<Vec<F>>,
+}
+
+impl JointCommitment {
+    pub fn size_bytes(&self) -> usize {
+        size_of::<Digest>()
+            + self
+                .row_tags
+                .iter()
+                .map(|u| u.len() * F::NUM_BYTES)
+                .sum::<usize>()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.size_bytes());
+        out.extend_from_slice(&self.root);
+        for tags in &self.row_tags {
+            write_fields(tags, &mut out);
+        }
+        out
+    }
+}
+
+/// Opening auxiliary proof for `Open(pp, cm; f, aux)` (Definition 2.12, §5.3–§5.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenAux {
+    /// Strictly increasing column indices in `0..n` whose columns are authenticated.
+    pub indices: Vec<usize>,
+    /// Pruned Merkle authentication proof for `indices`.
+    pub opening: MainOpening<F>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnVerifier {
     pub(crate) params: PcsParams,
-    pub(crate) code_id: Digest,
+    pub(crate) param_id: Digest,
 }
 
 pub(crate) struct Code {
     pub(crate) verifier: ColumnVerifier,
-    rows: QaEncoder<F, F>,
+    pub(crate) encoder: QaEncoder,
 }
 
 impl Code {
-    pub(crate) fn new(params: PcsParams, spectra: Vec<F>) -> Result<Self, CastorError> {
+    pub(crate) fn new(
+        params: PcsParams,
+        spectra: Vec<F>,
+        param_id: Digest,
+    ) -> Result<Self, CastorError> {
         if spectra.len() != params.encoded_cols() - params.cols() {
             return Err(CastorError::InvalidParameters(
                 "spectra have the wrong length",
             ));
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"castor/spectra/v3");
-        hasher.update(&(F::NUM_BYTES as u64).to_le_bytes());
-        update_fields(&mut hasher, &spectra);
-        let id = *hasher.finalize().as_bytes();
-        let rows = QaEncoder::new(params.log_cols(), params.log_inv_rate(), spectra);
+        let encoder = QaEncoder::new(params.log_cols(), params.log_inv_rate(), spectra);
         Ok(Self {
-            verifier: ColumnVerifier {
-                params,
-                code_id: id,
-            },
-            rows,
+            verifier: ColumnVerifier { params, param_id },
+            encoder,
         })
     }
 
     pub(crate) fn spectra(&self) -> &[F] {
-        self.rows.spectra()
+        self.encoder.spectra()
     }
 
-    pub(crate) fn commit_with_timings<W: EmbedInto<F>>(
+    /// Pure online parity encoding (no Merkle hashing, no OOD tags) for Table 3 microbenchmarks.
+    pub(crate) fn encode_parity_only(&self, witness: &[F]) -> Result<AlignedBuf<F>, CastorError> {
+        self.check_witness(witness)?;
+        Ok(self.encoder.encode_parity(witness, self.verifier.params.rows()))
+    }
+
+    pub(crate) fn commit_with_timings<H: HashSpec>(
         &self,
-        witness: Vec<W>,
-    ) -> Result<(CastorCommitment, CommitmentData<W>, CommitTimings), CastorError> {
+        witness: Vec<F>,
+    ) -> Result<(CastorCommitment, CommitmentData<H>, CommitTimings), CastorError> {
         self.check_witness(&witness)?;
         let rows = self.verifier.params.rows();
+        let domain = TreeDomain::outer_main(F::NUM_BYTES, rows);
 
         let start = Instant::now();
-        let (parity, tree) = self.rows.encode_and_commit(&witness, rows);
+        let (parity, tree) = self.encoder.encode_and_commit::<H>(&witness, rows, domain);
         let root = tree.root();
         let encode_and_merkle = start.elapsed();
 
         let start = Instant::now();
-        let zetas = self.verifier.outer_tag_points::<W>(&root);
-        let row_tags = evaluate_rows_at_points(&witness, rows, &zetas);
+        let (zetas, ell_0) = self.verifier.outer_ood::<H>(&root);
+        let zeta_refs: Vec<&[F]> = zetas.iter().map(Vec::as_slice).collect();
+        let row_tags = evaluate_rows_at_points(&witness, rows, &zeta_refs);
         let outer_tags = start.elapsed();
 
         let commitment = CastorCommitment {
@@ -103,8 +150,9 @@ impl Code {
                 parity,
                 tree,
                 row_tags,
+                ell_0,
                 params: self.verifier.params,
-                code_id: self.verifier.code_id,
+                param_id: self.verifier.param_id,
             },
             CommitTimings {
                 encode_and_merkle,
@@ -113,39 +161,268 @@ impl Code {
         ))
     }
 
-    pub(crate) fn commit<W: EmbedInto<F>>(
+    /// Single-tree joint commitment for `B >= 1` polynomials (§5.4).
+    pub(crate) fn commit_joint_with_timings<H: HashSpec>(
         &self,
-        witness: Vec<W>,
-    ) -> Result<(CastorCommitment, CommitmentData<W>), CastorError> {
-        let (commitment, data, _) = self.commit_with_timings(witness)?;
-        Ok((commitment, data))
+        witnesses: Vec<Vec<F>>,
+    ) -> Result<(JointCommitment, JointCommitmentData<H>, CommitTimings), CastorError> {
+        let num_tables = witnesses.len();
+        if num_tables == 0 {
+            return Err(CastorError::InvalidInput(
+                "joint commitment requires at least one table",
+            ));
+        }
+        for w in &witnesses {
+            self.check_witness(w)?;
+        }
+        let rows = self.verifier.params.rows();
+        let cols = self.verifier.params.cols();
+        let n_cols = self.verifier.params.encoded_cols();
+        let joint_width = num_tables * rows;
+        let domain = TreeDomain::outer_joint(F::NUM_BYTES, rows, num_tables);
+
+        let start = Instant::now();
+        // Encode each table's parity via Algorithm 1.
+        let parities: Vec<AlignedBuf<F>> = witnesses
+            .iter()
+            .map(|w| self.encoder.encode_parity(w, rows))
+            .collect();
+        // Pack all `B` tables column-interleaved `[col][table][row]` into one flat table for single-tree hashing.
+        let total_elems = n_cols * joint_width;
+        let mut packed_uninit = huge_uninit_vec::<F>(total_elems);
+        let chunk_cols = n_cols.min(256);
+        let par_cols = n_cols - cols;
+        let write_chunk = |(cid, dst_chunk): (usize, &mut [core::mem::MaybeUninit<F>])| {
+            let col_base = cid * chunk_cols;
+            let count = dst_chunk.len() / joint_width;
+            for local_c in 0..count {
+                let col = col_base + local_c;
+                let col_dst = &mut dst_chunk[local_c * joint_width..(local_c + 1) * joint_width];
+                if col < cols {
+                    for (b, w) in witnesses.iter().enumerate() {
+                        let src = &w[col * rows..(col + 1) * rows];
+                        for (d, &v) in col_dst[b * rows..(b + 1) * rows].iter_mut().zip(src) {
+                            d.write(v);
+                        }
+                    }
+                } else {
+                    let pcol = col - cols;
+                    debug_assert!(pcol < par_cols);
+                    for (b, p) in parities.iter().enumerate() {
+                        let src = &p[pcol * rows..(pcol + 1) * rows];
+                        for (d, &v) in col_dst[b * rows..(b + 1) * rows].iter_mut().zip(src) {
+                            d.write(v);
+                        }
+                    }
+                }
+            }
+        };
+        if total_elems >= 32768 {
+            packed_uninit
+                .par_chunks_mut(chunk_cols * joint_width)
+                .enumerate()
+                .for_each(write_chunk);
+        } else {
+            packed_uninit
+                .chunks_mut(chunk_cols * joint_width)
+                .enumerate()
+                .for_each(write_chunk);
+        }
+        drop(parities);
+        let packed = unsafe { assume_init_vec(packed_uninit) };
+        let tree = MerkleTree::<H>::new(&packed, joint_width, domain);
+        let root = tree.root();
+        let encode_and_merkle = start.elapsed();
+
+        let start = Instant::now();
+        let mut row_tags = Vec::with_capacity(num_tables);
+        let mut ell_0s = Vec::with_capacity(num_tables);
+        for (b, w) in witnesses.iter().enumerate() {
+            let (zetas, ell_0) = self.verifier.joint_ood::<H>(num_tables, &root, b);
+            let zeta_refs: Vec<&[F]> = zetas.iter().map(Vec::as_slice).collect();
+            row_tags.push(evaluate_rows_at_points(w, rows, &zeta_refs));
+            ell_0s.push(ell_0);
+        }
+        let outer_tags = start.elapsed();
+
+        let commitment = JointCommitment {
+            root,
+            num_tables,
+            row_tags: row_tags.clone(),
+        };
+        Ok((
+            commitment,
+            JointCommitmentData {
+                witnesses,
+                packed,
+                tree,
+                row_tags,
+                ell_0s,
+                params: self.verifier.params,
+                param_id: self.verifier.param_id,
+            },
+            CommitTimings {
+                encode_and_merkle,
+                outer_tags,
+            },
+        ))
     }
 
-    pub(crate) fn commit_full(
+    /// Verify `Open(pp, cm; f, aux)` (Definition 2.12, §5.3): authenticates `aux.indices` against
+    /// `cm.root`, verifies `M P == U` at `H_ood(id, rt)`, and checks that at least `n - radius`
+    /// authenticated columns match `Enc(M)`.
+    pub(crate) fn verify_open<H: HashSpec>(
         &self,
-        witness: Vec<F>,
-    ) -> Result<(CastorCommitment, CommitmentData<F>), CastorError> {
-        self.commit::<F>(witness)
+        commitment: &CastorCommitment,
+        witness: &[F],
+        aux: &OpenAux,
+        radius: usize,
+    ) -> Result<(), CastorError> {
+        use CastorError::InvalidProof;
+        self.check_witness(witness)
+            .map_err(|_| InvalidProof("open witness length mismatch"))?;
+        let p = self.verifier.params;
+        let rows = p.rows();
+        let cols = p.cols();
+        let n = p.encoded_cols();
+        if radius >= n {
+            return Err(InvalidProof("open radius must be below code length"));
+        }
+        let min_agree = n - radius;
+
+        if commitment.row_tags.len() != p.num_outer_tags() * rows {
+            return Err(InvalidProof("open commitment row_tags length"));
+        }
+        if aux.indices.len() < min_agree {
+            return Err(InvalidProof("open has fewer than n - e columns"));
+        }
+        self.verifier
+            .verify_columns::<H>(&commitment.root, &aux.indices, &aux.opening)?;
+
+        let (zetas, _) = self.verifier.outer_ood::<H>(&commitment.root);
+        let zeta_refs: Vec<&[F]> = zetas.iter().map(Vec::as_slice).collect();
+        let expected_tags = evaluate_rows_at_points(witness, rows, &zeta_refs);
+        if expected_tags != commitment.row_tags {
+            return Err(InvalidProof("open OOD row tags mismatch"));
+        }
+
+        let parity = self.encoder.encode_parity(witness, rows);
+        let mut agree = 0usize;
+        for (&col_idx, opened_col) in aux
+            .indices
+            .iter()
+            .zip(aux.opening.values.chunks_exact(rows))
+        {
+            let expected_col = if col_idx < cols {
+                &witness[col_idx * rows..(col_idx + 1) * rows]
+            } else {
+                let pcol = col_idx - cols;
+                &parity[pcol * rows..(pcol + 1) * rows]
+            };
+            if opened_col == expected_col {
+                agree += 1;
+            }
+        }
+        if agree < min_agree {
+            return Err(InvalidProof("open agreeing columns below n - e"));
+        }
+        Ok(())
     }
 
-    fn check_witness<W: BinaryField>(&self, witness: &[W]) -> Result<(), CastorError> {
+    /// Verify block `block_idx` of a single-tree joint commitment `Open` (§5.4).
+    pub(crate) fn verify_open_joint<H: HashSpec>(
+        &self,
+        commitment: &JointCommitment,
+        block_idx: usize,
+        witness: &[F],
+        aux: &OpenAux,
+        radius: usize,
+    ) -> Result<(), CastorError> {
+        use CastorError::InvalidProof;
+        self.check_witness(witness)
+            .map_err(|_| InvalidProof("open witness length mismatch"))?;
+        if block_idx >= commitment.num_tables || commitment.row_tags.len() != commitment.num_tables {
+            return Err(InvalidProof("invalid joint block index"));
+        }
+        let p = self.verifier.params;
+        let rows = p.rows();
+        let cols = p.cols();
+        let n = p.encoded_cols();
+        let joint_width = commitment.num_tables * rows;
+        if radius >= n {
+            return Err(InvalidProof("open radius must be below code length"));
+        }
+        let min_agree = n - radius;
+
+        if commitment.row_tags[block_idx].len() != p.num_outer_tags() * rows {
+            return Err(InvalidProof("open joint commitment row_tags length"));
+        }
+        if aux.indices.len() < min_agree {
+            return Err(InvalidProof("open joint has fewer than n - e columns"));
+        }
+        self.verifier.verify_joint_columns::<H>(
+            &commitment.root,
+            commitment.num_tables,
+            &aux.indices,
+            &aux.opening,
+        )?;
+
+        let (zetas, _) =
+            self.verifier
+                .joint_ood::<H>(commitment.num_tables, &commitment.root, block_idx);
+        let zeta_refs: Vec<&[F]> = zetas.iter().map(Vec::as_slice).collect();
+        let expected_tags = evaluate_rows_at_points(witness, rows, &zeta_refs);
+        if expected_tags != commitment.row_tags[block_idx] {
+            return Err(InvalidProof("open joint OOD row tags mismatch"));
+        }
+
+        let parity = self.encoder.encode_parity(witness, rows);
+        let mut agree = 0usize;
+        for (&col_idx, joint_col) in aux
+            .indices
+            .iter()
+            .zip(aux.opening.values.chunks_exact(joint_width))
+        {
+            let opened_col = &joint_col[block_idx * rows..(block_idx + 1) * rows];
+            let expected_col = if col_idx < cols {
+                &witness[col_idx * rows..(col_idx + 1) * rows]
+            } else {
+                let pcol = col_idx - cols;
+                &parity[pcol * rows..(pcol + 1) * rows]
+            };
+            if opened_col == expected_col {
+                agree += 1;
+            }
+        }
+        if agree < min_agree {
+            return Err(InvalidProof("open joint agreeing columns below n - e"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_witness(&self, witness: &[F]) -> Result<(), CastorError> {
         if witness.len() != self.verifier.params.num_values() {
             return Err(CastorError::InvalidInput("witness has the wrong length"));
         }
         Ok(())
     }
 
-    pub(crate) fn check_input<W>(
-        &self,
-        data: &CommitmentData<W>,
-        point: &[F],
-    ) -> Result<(), CastorError> {
-        if data.params != self.verifier.params
-            || data.code_id != self.verifier.code_id
-            || point.len() != self.verifier.params.ell()
-        {
+    pub(crate) fn check_data<H: HashSpec>(&self, data: &CommitmentData<H>) -> Result<(), CastorError> {
+        if data.params != self.verifier.params || data.param_id != self.verifier.param_id {
             return Err(CastorError::InvalidInput(
-                "commitment data or point does not match setup",
+                "commitment data does not match setup",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_joint_data<H: HashSpec>(
+        &self,
+        data: &JointCommitmentData<H>,
+    ) -> Result<(), CastorError> {
+        if data.params != self.verifier.params || data.param_id != self.verifier.param_id {
+            return Err(CastorError::InvalidInput(
+                "joint commitment data does not match setup",
             ));
         }
         Ok(())
@@ -153,78 +430,109 @@ impl Code {
 }
 
 impl ColumnVerifier {
-    fn absorb_shape<W: BinaryField>(&self, transcript: &mut Transcript) {
-        let p = self.params;
-        let shape = [
-            p.ell(),
-            p.log_rows(),
-            p.log_inv_rate(),
-            p.num_queries(),
-            p.num_outer_tags(),
-            p.cap_log(),
-            F::NUM_BYTES,
-        ];
-        transcript.absorb(
-            b"shape",
-            &shape.map(|v| v as u64).map(u64::to_le_bytes).concat(),
-        );
-        if W::NUM_BYTES != F::NUM_BYTES {
-            transcript.absorb(b"systematic-width", &(W::NUM_BYTES as u64).to_le_bytes());
-        }
-        transcript.absorb(b"spectra", &self.code_id);
+    /// Commit-phase OOD oracle `H_ood(id, rt) -> ((zeta_1..t), ell_0)` (§5.3).
+    pub(crate) fn outer_ood<H: HashSpec>(&self, root: &Digest) -> (Vec<Vec<F>>, Digest) {
+        derive_ood_points::<H>(
+            &self.param_id,
+            root,
+            self.params.num_outer_tags(),
+            self.params.log_cols(),
+        )
     }
 
-    /// Deterministically derive the `u` commit-phase tag points `zeta_1..zeta_u in F^mu2`
-    /// strictly from the fixed outer root and public parameters (independent of any evaluation point).
-    pub(crate) fn outer_tag_points<W: BinaryField>(&self, root: &Digest) -> Vec<Vec<F>> {
-        let u = self.params.num_outer_tags();
-        if u == 0 {
-            return Vec::new();
-        }
-        let mu2 = self.params.log_cols();
-        let mut commit_tr = Transcript::new(b"castor/commit-tags/v3");
-        self.absorb_shape::<W>(&mut commit_tr);
-        commit_tr.absorb(b"main-root", root);
-        let flat = commit_tr.fields(b"outer-zeta", u * mu2);
-        flat.chunks_exact(mu2).map(<[F]>::to_vec).collect()
-    }
-
-    pub(crate) fn begin<W: BinaryField>(
+    /// Single-tree joint commitment OOD oracle `H_ood^joint(id, B, rt, b)` (§5.4).
+    pub(crate) fn joint_ood<H: HashSpec>(
         &self,
-        transcript: &mut Transcript,
-        scheme: &[u8],
-        commitment: &CastorCommitment,
-        point: &[F],
-        y: F,
-    ) {
-        transcript.absorb(b"scheme", scheme);
-        self.absorb_shape::<W>(transcript);
-        transcript.absorb(b"main-root", &commitment.root);
-        transcript.absorb_fields(b"outer-row-tags", &commitment.row_tags);
-        transcript.absorb_fields(b"point", point);
-        transcript.absorb_fields(b"value", &[y]);
+        num_tables: usize,
+        root: &Digest,
+        block_idx: usize,
+    ) -> (Vec<Vec<F>>, Digest) {
+        derive_joint_ood_points::<H>(
+            &self.param_id,
+            num_tables,
+            root,
+            block_idx,
+            self.params.num_outer_tags(),
+            self.params.log_cols(),
+        )
     }
 
-    pub(crate) fn verify_columns<W: BinaryField>(
+    pub(crate) fn verify_columns<H: HashSpec>(
         &self,
         root: &Digest,
         indices: &[usize],
-        opening: &MainOpening<W, F>,
+        opening: &MainOpening<F>,
     ) -> Result<(), CastorError> {
-        if verify_split(
+        let domain = TreeDomain::outer_main(F::NUM_BYTES, self.params.rows());
+        if verify_main::<F, H>(
             root,
             indices,
             opening,
             self.params.rows(),
-            self.params.cols(),
             self.params.log_encoded_cols(),
             self.params.cap_log(),
+            domain,
         ) {
             Ok(())
         } else {
             Err(CastorError::InvalidProof("main column authentication"))
         }
     }
+
+    pub(crate) fn verify_joint_columns<H: HashSpec>(
+        &self,
+        root: &Digest,
+        num_tables: usize,
+        indices: &[usize],
+        opening: &MainOpening<F>,
+    ) -> Result<(), CastorError> {
+        let joint_width = num_tables * self.params.rows();
+        let domain = TreeDomain::outer_joint(F::NUM_BYTES, self.params.rows(), num_tables);
+        if verify_main::<F, H>(
+            root,
+            indices,
+            opening,
+            joint_width,
+            self.params.log_encoded_cols(),
+            self.params.cap_log(),
+            domain,
+        ) {
+            Ok(())
+        } else {
+            Err(CastorError::InvalidProof("joint main column authentication"))
+        }
+    }
+}
+
+/// Compute public parameter digest `id` binding geometry, field/hash, schedule, spectra, and
+/// static Stage-1 RS Merkle root `rt_stat` (§5.3).
+pub(crate) fn compute_param_id<H: HashSpec>(
+    params: PcsParams,
+    schedule: &crate::rs_beep::RsBeepSchedule,
+    spectra: &[F],
+    param_root: &Digest,
+) -> Digest {
+    let mut h = H::Hasher::new();
+    h.update(b"castor/param-id/v4/");
+    h.update(H::NAME.as_bytes());
+    h.update(b"/poly128-x128+x7+x2+x+1/");
+    for v in [
+        params.ell(),
+        params.log_rows(),
+        params.log_inv_rate(),
+        params.num_queries(),
+        params.num_outer_tags(),
+        params.outer_fold_tags(),
+        params.cap_log(),
+        F::NUM_BYTES,
+    ] {
+        h.update(&(v as u64).to_le_bytes());
+    }
+    schedule.hash_into::<H>(&mut h);
+    h.update(param_root);
+    h.update(&(spectra.len() as u64).to_le_bytes());
+    h.update(F::as_bytes(spectra));
+    h.finalize_digest()
 }
 
 pub(crate) fn sample_spectra(params: PcsParams, rng: &mut impl Rng) -> Vec<F> {
@@ -233,20 +541,24 @@ pub(crate) fn sample_spectra(params: PcsParams, rng: &mut impl Rng) -> Vec<F> {
         .collect()
 }
 
-/// Retained witness, natural-order encoded parity columns, Merkle tree, and commit-phase row tags.
-pub struct CommitmentData<W = F> {
-    pub(crate) witness: Vec<W>,
-    /// Parity blocks only (`(inv_rate - 1) * cols * rows`) in natural column order `K..cK`.
+/// Retained single-table witness, parity columns, Merkle tree, commit OOD tags, and `ell_0`.
+pub struct CommitmentData<H: HashSpec = Blake3Hash> {
+    pub(crate) witness: Vec<F>,
     parity: AlignedBuf<F>,
-    tree: MerkleTree,
+    tree: MerkleTree<H>,
     pub(crate) row_tags: Vec<F>,
+    pub(crate) ell_0: Digest,
     params: PcsParams,
-    code_id: Digest,
+    param_id: Digest,
 }
 
-impl<W: BinaryField> CommitmentData<W> {
+impl<H: HashSpec> CommitmentData<H> {
     pub fn root(&self) -> Digest {
         self.tree.root()
+    }
+
+    pub fn ell_0(&self) -> Digest {
+        self.ell_0
     }
 
     pub fn commitment(&self) -> CastorCommitment {
@@ -256,7 +568,27 @@ impl<W: BinaryField> CommitmentData<W> {
         }
     }
 
-    pub(crate) fn open_columns(&self, indices: &[usize]) -> MainOpening<W, F> {
+    pub fn witness(&self) -> &[F] {
+        &self.witness
+    }
+
+    /// Produce full opening auxiliary data `aux` containing all `n` columns for `Open`.
+    pub fn open_full_aux(&self) -> OpenAux {
+        let indices: Vec<usize> = (0..self.params.encoded_cols()).collect();
+        let opening = self.open_columns(&indices);
+        OpenAux { indices, opening }
+    }
+
+    /// Produce partial opening auxiliary data `aux` on strictly increasing `indices` for `Open`.
+    pub fn open_partial_aux(&self, indices: &[usize]) -> OpenAux {
+        let opening = self.open_columns(indices);
+        OpenAux {
+            indices: indices.to_vec(),
+            opening,
+        }
+    }
+
+    pub(crate) fn open_columns(&self, indices: &[usize]) -> MainOpening<F> {
         self.tree.open_split(
             &self.witness,
             &self.parity,
@@ -264,5 +596,54 @@ impl<W: BinaryField> CommitmentData<W> {
             indices,
             self.params.cap_log(),
         )
+    }
+}
+
+/// Retained single-tree joint commitment data for `B` tables (§5.4).
+pub struct JointCommitmentData<H: HashSpec = Blake3Hash> {
+    pub(crate) witnesses: Vec<Vec<F>>,
+    packed: Vec<F>,
+    tree: MerkleTree<H>,
+    pub(crate) row_tags: Vec<Vec<F>>,
+    pub(crate) ell_0s: Vec<Digest>,
+    params: PcsParams,
+    param_id: Digest,
+}
+
+impl<H: HashSpec> JointCommitmentData<H> {
+    pub fn root(&self) -> Digest {
+        self.tree.root()
+    }
+
+    pub fn ell_0s(&self) -> &[Digest] {
+        &self.ell_0s
+    }
+
+    pub fn num_tables(&self) -> usize {
+        self.witnesses.len()
+    }
+
+    pub fn commitment(&self) -> JointCommitment {
+        JointCommitment {
+            root: self.tree.root(),
+            num_tables: self.witnesses.len(),
+            row_tags: self.row_tags.clone(),
+        }
+    }
+
+    pub fn open_full_aux(&self) -> OpenAux {
+        let indices: Vec<usize> = (0..self.params.encoded_cols()).collect();
+        let opening = self.open_columns(&indices);
+        OpenAux { indices, opening }
+    }
+
+    pub(crate) fn open_columns(&self, indices: &[usize]) -> MainOpening<F> {
+        let joint_width = self.witnesses.len() * self.params.rows();
+        let multi = self.tree.open(&self.packed, joint_width, indices, self.params.cap_log());
+        MainOpening {
+            values: multi.values,
+            siblings: multi.siblings,
+            cap: multi.cap,
+        }
     }
 }

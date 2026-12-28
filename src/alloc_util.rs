@@ -107,7 +107,7 @@ pub(crate) unsafe fn slice_as_uninit_mut<T>(s: &mut [T]) -> &mut [MaybeUninit<T>
 ///
 /// Guarantees 64-byte alignment of the base pointer so AVX-512 non-temporal streaming stores
 /// (`_mm512_stream_si512`) can scatter cache-line-multiple blocks with zero Read-For-Ownership.
-pub(crate) struct AlignedBuf<T> {
+pub struct AlignedBuf<T> {
     ptr: NonNull<T>,
     len: usize,
     align: usize,
@@ -116,6 +116,37 @@ pub(crate) struct AlignedBuf<T> {
 // SAFETY: `AlignedBuf<T>` owns its allocation exclusively, like `Vec<T>`.
 unsafe impl<T: Send> Send for AlignedBuf<T> {}
 unsafe impl<T: Sync> Sync for AlignedBuf<T> {}
+
+impl AlignedBuf<crate::field::Poly128> {
+    /// Allocate a zero-initialized 64-byte (or 4096-byte for `>= 32 MiB`) aligned `Poly128` buffer.
+    /// Guarantees cache-line alignment for AVX-512 loads/stores without split-line penalties.
+    pub(crate) fn new_zeroed(len: usize) -> Self {
+        type T = crate::field::Poly128;
+        if len == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                align: align_of::<T>().max(64),
+            };
+        }
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .expect("AlignedBuf allocation size overflow");
+        let align = if bytes >= HUGEPAGE_THRESHOLD {
+            4096.max(align_of::<T>())
+        } else {
+            64.max(align_of::<T>())
+        };
+        let layout = Layout::from_size_align(bytes, align).expect("invalid AlignedBuf layout");
+        // SAFETY: `layout` has non-zero size and `Poly128(0u128)` is a valid zero-initialized value.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw.cast::<T>()) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        advise_hugepage(raw, bytes);
+        Self { ptr, len, align }
+    }
+}
 
 impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
     /// Allocate an uninitialized aligned buffer of `len` elements with `MADV_HUGEPAGE`.
