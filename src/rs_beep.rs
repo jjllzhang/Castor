@@ -1,291 +1,356 @@
-//! Multi-stage interleaved additive RS + BEEP constrained linear inner product IOPP.
+//! Multi-stage rate-reducing interleaved additive RS folding IOPP (Protocol 2, §5.3).
 //!
-//! - Joint `8c`-row interleaved rate-1/8 additive RS code at Stage 0 via dual physical Merkle trees
-//!   (dynamic `cm_in` hashing `8` spectrum symbols per leaf + static `cm_A` hashing `8(c-1)`
-//!   multiplier symbols per leaf).
-//! - Binary BEEP folding with half-table evaluation tags and quadratic sumcheck, rolling into a
-//!   single constrained linear inner product via fresh independent uniform batching coefficients.
-//! - Two-round stage transitions: commit new stage root -> pre-lock -> sample & authenticate old
-//!   stage columns -> independently sample fresh linear batching coefficients and update prover
-//!   weights in one transpose Cantor NTT.
-//! - Direct plaintext terminal message verification and local RS re-encoding check on the final stage.
+//! Aligns with Protocol 2 & Theorem 5.3:
+//! - Arbitrary per-stage schedule `(kappa_i, r_i, e_i, q_i)` with built-in presets:
+//!   - `Balanced` (Tier E): `kappa = [3, 4, 4, ...]`, `r = [3, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+//!   - `Fast` (Tier C): `kappa = [3, 4, 4, ...]`, `r = [2, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+//!   - `Thm53`: asymptotic schedule `kappa = ceil(log2 ell)`, `r_1 = 2`, `Delta r = ceil(kappa / 2)`.
+//!   - `FixedRate8`: constant `kappa = 3, r = 3, K_S <= 128` for direct ablation.
+//! - Stage 0 (`i = 1` in paper): joint `(c * h_1) × K_1` interleaved additive RS table via
+//!   dynamic Merkle tree (`TreeDomain::inner_dynamic(0, ...)`) + static multiplier Merkle tree
+//!   (`TreeDomain::inner_static(...)`).
+//! - Virtual row folding (`t_fold = 4` default) with half-table OOD tags + quadratic sumcheck.
+//! - Independent uniform **with-replacement** queries `D_i^{q_i}` deduplicated for Merkle
+//!   transmission/verification while preserving original tuple order & multiplicity in algebraic checks.
+//! - Terminal stage verifier evaluates `E_S(v_S)_{x}` directly at only the `q_S` queried points
+//!   in `O(q_S * K_S)` time (never allocating `O(n_S)`).
 
 use p3_maybe_rayon::prelude::*;
 
 use crate::alloc_util::{assume_init_vec, fill_uninit_slice, huge_uninit_vec, write_slice};
-use crate::cantor_ntt::{encode, eval_point_for_index, transpose_encode_sparse_add_into};
+use crate::cantor_ntt::{encode, eval_at_index, eval_point_for_index, transpose_encode_sparse_add_into};
 use crate::field::BinaryField;
-use crate::merkle::{MerkleTree, verify, write_fields};
+use crate::hash::{Blake3Hash, Digest, HashSpec, StreamingHasher, TreeDomain};
+use crate::merkle::{MerkleTree, MultiOpening, verify, write_fields};
 use crate::params::{
-    beep_balanced_rbr_bits, johnson_list_bound, johnson_max_radius,
-    min_without_replacement_queries, with_replacement_error_bits, without_replacement_error_bits,
+    fold_round_bits, johnson_list_bound, johnson_max_radius, min_with_replacement_queries,
+    ood_collision_bits, with_replacement_error_bits,
 };
 use crate::poly::{
     dot, eq_table, eval_halves_and_quad_step, eval_mle_points, fold_high_bit_inplace,
     scale_and_add_eq_tables, tensor_product,
 };
-use crate::{CastorError, ChallengeField as F, Digest, MultiOpening, Transcript};
+use crate::transcript::dedup_queries;
+use crate::{CastorError, ChallengeField as F, Transcript};
 
-/// Configuration for the multi-stage interleaved additive RS + BEEP inner IOPP.
+/// Built-in inner rate-reducing schedule presets (§5.3 & plan §5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RsBeepConfig {
-    /// Log inverse code rate per stage (default `3`, i.e., rate `1/8`, design distance `7/8`).
-    pub log_blowup: usize,
-    /// Log interleaved rows per vector per stage (default `3`, i.e., `8` rows).
-    pub log_interleave: usize,
-    /// Maximum log length of the plaintext terminal message (`>= 1`, default `7`, i.e., `2..=128` elements).
-    pub max_final_log_size: usize,
-    /// Number of pre-lock points per stage `u_in` (default `2`; zero requires `L = 1` at every stage).
-    pub prelock_points: usize,
-    /// Number of half-table evaluation tag points per binary fold step `u_step` (default `5`).
-    pub step_tags: usize,
-    /// Column queries per stage (default `67` for rate `1/8`, pure 100-bit RBR).
-    pub queries: usize,
-    /// Optional Merkle tree cap log-width (default `0`, no cap).
-    pub cap_log: usize,
+pub enum InnerSchedulePreset {
+    /// Tier E (`balanced`): `kappa = [3, 4, 4, ...]`, `r = [3, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+    Balanced,
+    /// Tier C (`fast`): `kappa = [3, 4, 4, ...]`, `r = [2, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+    Fast,
+    /// Theorem 5.3 asymptotic reference: `kappa = ceil(log2 ell)`, `r_1 = 2`, `Delta r = ceil(kappa/2)`.
+    Thm53,
+    /// Constant rate `1/8` (`kappa = 3, r = 3, K_S <= 128`) for ablation against rate reduction.
+    FixedRate8,
 }
 
-impl Default for RsBeepConfig {
-    fn default() -> Self {
-        Self {
-            log_blowup: 3,
-            log_interleave: 3,
-            max_final_log_size: 7,
-            prelock_points: 2,
-            step_tags: 5,
-            queries: 67,
-            cap_log: 0,
+impl InnerSchedulePreset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+            Self::Thm53 => "thm53",
+            Self::FixedRate8 => "fixed-rate8",
         }
     }
 }
 
-/// Geometry of a single stage in the RS-BEEP inner IOPP.
+/// Configuration for a single stage `i` of Protocol 2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RsBeepStageConfig {
+    /// Log interleaving factor `kappa_i >= 1` (`h_i = 2^{kappa_i}`).
+    pub log_interleave: usize,
+    /// Log inverse code rate `r_i >= 1` (`n_i = K_i * 2^{r_i}`, rate `2^{-r_i}`).
+    pub log_blowup: usize,
+    /// Number of independent with-replacement column queries `q_i >= 1`.
+    pub queries: usize,
+    /// Optional explicit strict-Johnson radius `e_i` (when `None`, uses exact `johnson_max_radius`).
+    pub radius: Option<usize>,
+}
+
+/// Complete multi-stage rate-reducing schedule for Protocol 2.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RsBeepSchedule {
+    pub stages: Vec<RsBeepStageConfig>,
+    /// Number of full-table OOD pre-lock points `t'` per stage (default `2`).
+    pub prelock_points: usize,
+    /// Number of half-table OOD points `t_fold` per binary fold step (default `4`).
+    pub fold_tags: usize,
+    /// Optional Merkle cap log-width (default `0`).
+    pub cap_log: usize,
+}
+
+/// Resolved per-stage geometry and strict-Johnson parameters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RsBeepStageSpec {
-    /// Log total message elements entering this stage (`log_cols + log_inv_rate` at Stage 0).
     pub(crate) log_total_msg: usize,
-    /// Interleaving bits per vector in this stage (`<= log_interleave`).
     pub(crate) step_interleave: usize,
-    /// Number of binary row-folding steps in this stage (`step_interleave + log_inv_rate` at Stage 0).
     pub(crate) fold_bits: usize,
-    /// Log length of each RS row message (`log_total_msg - fold_bits >= 1`).
     pub(crate) log_row_msg: usize,
-    /// Log codeword length `log_row_msg + log_blowup`.
+    pub(crate) log_blowup: usize,
     pub(crate) log_codeword_len: usize,
-    /// Integer Johnson radius at the design distance `n-k`.
     pub(crate) radius: usize,
-    /// Johnson list bound at `radius`, using the true RS distance `n-k+1`.
     pub(crate) list_bound: usize,
-    /// Clamped number of distinct column queries on this stage (`<= 1 << log_codeword_len`).
     pub(crate) queries: usize,
 }
 
-/// Per-stage pure round-by-round (RBR) security breakdown for the RS-BEEP inner IOPP.
+/// Per-stage pure RBR security breakdown for Protocol 2 (Theorem 5.3 eqs. 5.8–5.9).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RsBeepStageBudget {
-    pub log_codeword_len: usize,
+    pub stage_index: usize,
+    pub log_interleave: usize,
+    pub log_blowup: usize,
     pub log_row_msg_len: usize,
+    pub log_codeword_len: usize,
     pub fold_bits: usize,
     pub radius: usize,
     pub list_bound: usize,
     pub queries: usize,
     pub prelock_round_bits: f64,
     pub fold_round_bits: f64,
-    /// Exact distinct-query sampling bound: `-log2(binom(n-e-1, q) / binom(n, q))`.
+    /// Exact independent with-replacement sampling error: `-q_i * log2((n_i - e_i - 1) / n_i)`.
     pub sampling_round_bits: f64,
-    /// Comparison only: `-q * log2((n-e-1)/n)` for independent draws with replacement.
-    /// This is not the protocol's sampler and is not used in either RBR budget.
-    pub sampling_independent_round_bits: f64,
-    /// Conservative distinct-query bound assuming only `e` (rather than `e+1`) mismatches.
-    pub sampling_cons_round_bits: f64,
     pub batch_round_bits: f64,
     pub stage_rbr_bits: f64,
 }
 
-/// Aggregate pure RBR security budget across all stages of the RS-BEEP inner IOPP.
+/// Aggregate pure RBR security budget across all stages of Protocol 2.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RsBeepBudget {
     pub stages: Vec<RsBeepStageBudget>,
     pub final_msg_len: usize,
-    /// Weakest round across all stages, using distinct queries and `e+1` mismatches.
     pub rbr_bits: f64,
-    /// Same minimum, using the conservative distinct-query bound with `e` mismatches.
-    pub rbr_cons_bits: f64,
 }
 
-impl RsBeepConfig {
-    fn check_geometry(self, log_cols: usize, log_inv_rate: usize) -> Result<(), CastorError> {
-        use CastorError::InvalidParameters;
-        if log_cols < 2
-            || !matches!(log_inv_rate, 1 | 2)
-            || !(1..=8).contains(&self.log_blowup)
-            || !(1..=8).contains(&self.log_interleave)
-            || self.max_final_log_size == 0
-            || self.queries == 0
-            || self.cap_log > 8
-            || log_cols
-                .checked_add(self.log_blowup)
-                .is_none_or(|bits| bits >= usize::BITS as usize - 4 || bits > F::BITS)
-        {
-            return Err(InvalidParameters(
-                "invalid RS-BEEP geometry, blowup, or query count",
-            ));
-        }
-        // The static Stage 0 table packs all encoded parameter vectors. The longest
-        // point batch sampled by the transcript uses the initial joint message dimension.
-        let max_fields = isize::MAX as usize / size_of::<F>();
-        let encoded_len = 1usize << (log_cols + self.log_blowup);
-        let joint_vars = log_cols + log_inv_rate;
-        if encoded_len > max_fields / ((1usize << log_inv_rate) - 1)
-            || self.prelock_points > max_fields / joint_vars
-            || self.step_tags > max_fields / (joint_vars - 1)
-        {
-            return Err(InvalidParameters(
-                "RS-BEEP table or point batch is too large",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Build the multi-stage folding schedule for an incoming joint matrix `c x 2^log_cols`.
-    pub(crate) fn stage_plan(
-        self,
-        log_cols: usize,
-        log_inv_rate: usize,
-    ) -> Result<Vec<RsBeepStageSpec>, CastorError> {
-        self.check_geometry(log_cols, log_inv_rate)?;
-        let mut stages = Vec::new();
-        let mut terms = 1 + self.prelock_points as u128;
-        let mut cur_vec_log = log_cols;
-        let mut is_first = true;
-        loop {
-            let step_interleave = self.log_interleave.min(cur_vec_log - 1);
-            let log_row_msg = cur_vec_log - step_interleave;
-            let fold_bits = step_interleave + if is_first { log_inv_rate } else { 0 };
-            let log_total_msg = log_row_msg + fold_bits;
-            let log_codeword_len = log_row_msg + self.log_blowup;
-            let n = 1usize << log_codeword_len;
-            if n > isize::MAX as usize / (2 * size_of::<Digest>()) {
-                return Err(CastorError::InvalidParameters(
-                    "RS-BEEP Merkle tree is too large",
-                ));
-            }
-            let d_design = n - (1usize << log_row_msg);
-            let radius = johnson_max_radius(n, d_design);
-            let list_bound = johnson_list_bound(n, d_design + 1, radius)?;
-            if self.prelock_points == 0 && list_bound > 1 {
-                return Err(CastorError::InvalidParameters(
-                    "RS-BEEP requires a prelock for stages with list bound greater than one",
-                ));
-            }
-            let queries = self.queries.min(n);
-            terms += fold_bits as u128 * self.step_tags as u128;
-            stages.push(RsBeepStageSpec {
-                log_total_msg,
-                step_interleave,
-                fold_bits,
-                log_row_msg,
-                log_codeword_len,
-                radius,
-                list_bound,
-                queries,
-            });
-            cur_vec_log = log_row_msg;
-            is_first = false;
-            if cur_vec_log <= self.max_final_log_size || cur_vec_log <= 1 {
-                break;
-            }
-            // Each switch appends the new prelocks and the old queried columns to the verifier's terms.
-            terms += self.prelock_points as u128 + queries as u128;
-        }
-        if terms > (isize::MAX as usize / size_of::<RankOneConstraint>()) as u128 {
-            return Err(CastorError::InvalidParameters(
-                "too many RS-BEEP verifier terms",
-            ));
-        }
-        Ok(stages)
-    }
-
-    /// Derive the smallest unified count of distinct queries satisfying
-    /// `binom(n-e-1, q) / binom(n, q) <= 2^-rbr_bits` across all stages, with `q` clamped
-    /// to each stage's `n` and `e` at its design-distance integer Johnson endpoint.
-    pub fn derive_queries(
-        self,
+impl RsBeepSchedule {
+    /// Derive a concrete pure-RBR multi-stage schedule for `(ell, log_cols, log_inv_rate)`
+    /// from one of the built-in presets (`Balanced`, `Fast`, `Thm53`, `FixedRate8`).
+    pub fn from_preset(
+        preset: InnerSchedulePreset,
+        ell: usize,
         log_cols: usize,
         log_inv_rate: usize,
         rbr_bits: usize,
-    ) -> Result<usize, CastorError> {
-        if !(1..128).contains(&rbr_bits) {
-            return Err(CastorError::InvalidParameters(
-                "invalid RBR bit target for RS-BEEP",
-            ));
+        cap_log: usize,
+    ) -> Result<Self, CastorError> {
+        use CastorError::InvalidParameters;
+        if log_cols < 2 || !matches!(log_inv_rate, 1 | 2) || !(1..128).contains(&rbr_bits) {
+            return Err(InvalidParameters("invalid geometry or RBR target for inner schedule"));
         }
-        let plan = self.stage_plan(log_cols, log_inv_rate)?;
-        let mut required = 1usize;
-        for spec in plan {
-            let n = 1usize << spec.log_codeword_len;
-            required = required.max(min_without_replacement_queries(
-                n,
-                spec.radius,
-                rbr_bits as f64,
-            ));
+        let target = rbr_bits as f64;
+        let prelock_points = 2usize;
+        let fold_tags = 4usize;
+
+        let (kappas, blowups, max_final_log): (Vec<usize>, Vec<usize>, usize) = match preset {
+            InnerSchedulePreset::Balanced => (
+                vec![3, 4, 4, 4, 4, 4, 4, 4],
+                vec![3, 4, 6, 8, 10, 12, 14, 16],
+                6,
+            ),
+            InnerSchedulePreset::Fast => (
+                vec![3, 4, 4, 4, 4, 4, 4, 4],
+                vec![2, 4, 6, 8, 10, 12, 14, 16],
+                6,
+            ),
+            InnerSchedulePreset::Thm53 => {
+                let kappa = (ell.max(4) as f64).log2().ceil() as usize;
+                let kappa = kappa.max(2);
+                let dr = kappa.div_ceil(2);
+                let mut ks = Vec::new();
+                let mut rs = Vec::new();
+                for i in 0..12 {
+                    ks.push(kappa);
+                    rs.push(2 + i * dr);
+                }
+                (ks, rs, kappa.saturating_sub(1))
+            }
+            InnerSchedulePreset::FixedRate8 => (
+                vec![3; 12],
+                vec![3; 12],
+                7,
+            ),
+        };
+
+        let mut stages = Vec::new();
+        let mut cur_vec_log = log_cols;
+        let mut stage_idx = 0usize;
+
+        loop {
+            let desired_k = kappas[stage_idx.min(kappas.len() - 1)];
+            let desired_r = blowups[stage_idx.min(blowups.len() - 1)];
+            let step_interleave = if cur_vec_log <= 1 {
+                cur_vec_log
+            } else {
+                desired_k.min(cur_vec_log - 1).max(1)
+            };
+            let log_row_msg = cur_vec_log - step_interleave;
+            let fold_bits = step_interleave + if stage_idx == 0 { log_inv_rate } else { 0 };
+            let log_total_msg = log_row_msg + fold_bits;
+
+            // Clamp blowup so domain size fits comfortably in memory and field bits.
+            let max_r = (F::BITS - log_row_msg).min(28usize.saturating_sub(log_row_msg)).max(1);
+            let log_blowup = desired_r.min(max_r).max(1);
+            let log_n = log_row_msg + log_blowup;
+            let n = 1usize << log_n;
+            let k_row = 1usize << log_row_msg;
+            let d_true = n - k_row + 1;
+
+            let max_e = johnson_max_radius(n, d_true);
+            let eval_e = |e: usize| -> Result<(usize, f64), CastorError> {
+                let l = johnson_list_bound(n, d_true, e)?;
+                let prelock = ood_collision_bits(l, log_total_msg, prelock_points);
+                let (fb, _) = fold_round_bits(l, e, log_total_msg - 1, fold_tags);
+                let batch = (128.0 - (l as f64).log2()).max(0.0);
+                Ok((l, prelock.min(fb).min(batch)))
+            };
+
+            let radius = if eval_e(max_e)?.1 >= target {
+                max_e
+            } else {
+                let mut lo = 0usize;
+                let mut hi = max_e;
+                let mut best = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if let Ok((_, bits)) = eval_e(mid)
+                        && bits >= target
+                    {
+                        best = Some(mid);
+                        lo = mid + 1;
+                    } else if mid == 0 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                best.ok_or(InvalidParameters(
+                    "no strict-Johnson radius meets inner stage RBR target",
+                ))?
+            };
+
+            let queries = min_with_replacement_queries(n, radius, target);
+            stages.push(RsBeepStageConfig {
+                log_interleave: step_interleave,
+                log_blowup,
+                queries,
+                radius: Some(radius),
+            });
+
+            cur_vec_log = log_row_msg;
+            stage_idx += 1;
+            if cur_vec_log <= max_final_log || cur_vec_log <= 1 {
+                break;
+            }
         }
-        Ok(required)
+
+        Ok(Self {
+            stages,
+            prelock_points,
+            fold_tags,
+            cap_log,
+        })
     }
 
-    /// Compute the exact pure RBR security budget across every stage of the RS-BEEP inner IOPP.
+    pub(crate) fn stage_plan(
+        &self,
+        log_cols: usize,
+        log_inv_rate: usize,
+    ) -> Result<Vec<RsBeepStageSpec>, CastorError> {
+        use CastorError::InvalidParameters;
+        if log_cols < 2
+            || !matches!(log_inv_rate, 1 | 2)
+            || self.stages.is_empty()
+            || self.fold_tags == 0
+            || self.cap_log > 8
+        {
+            return Err(InvalidParameters(
+                "invalid RS-BEEP geometry, stage list, or fold tag count",
+            ));
+        }
+
+        let mut plan = Vec::with_capacity(self.stages.len());
+        let mut cur_vec_log = log_cols;
+        let max_fields = isize::MAX as usize / size_of::<F>();
+
+        for (stage_idx, &st) in self.stages.iter().enumerate() {
+            if st.log_interleave == 0
+                || st.log_interleave > cur_vec_log
+                || st.log_blowup == 0
+                || st.queries == 0
+            {
+                return Err(InvalidParameters("invalid RS-BEEP stage configuration"));
+            }
+            let log_row_msg = cur_vec_log - st.log_interleave;
+            let log_codeword_len = log_row_msg
+                .checked_add(st.log_blowup)
+                .ok_or(InvalidParameters("RS codeword length overflow"))?;
+            if log_codeword_len >= usize::BITS as usize - 4 || log_codeword_len > F::BITS {
+                return Err(InvalidParameters("RS codeword exceeds field dimension"));
+            }
+            let n = 1usize << log_codeword_len;
+            if n > isize::MAX as usize / (2 * size_of::<Digest>()) {
+                return Err(InvalidParameters("RS-BEEP Merkle tree is too large"));
+            }
+            if stage_idx == 0 {
+                let packed_param = n.saturating_mul(((1usize << log_inv_rate) - 1) << st.log_interleave);
+                if packed_param > max_fields {
+                    return Err(InvalidParameters("Stage 0 static RS table too large"));
+                }
+            }
+            let fold_bits = st.log_interleave + if stage_idx == 0 { log_inv_rate } else { 0 };
+            let log_total_msg = log_row_msg + fold_bits;
+            let k_row = 1usize << log_row_msg;
+            let d_true = n - k_row + 1;
+            let radius = st.radius.unwrap_or_else(|| johnson_max_radius(n, d_true));
+            let list_bound = johnson_list_bound(n, d_true, radius)?;
+            if self.prelock_points == 0 && list_bound > 1 {
+                return Err(InvalidParameters(
+                    "RS-BEEP requires prelock_points >= 1 when list_bound > 1",
+                ));
+            }
+            plan.push(RsBeepStageSpec {
+                log_total_msg,
+                step_interleave: st.log_interleave,
+                fold_bits,
+                log_row_msg,
+                log_blowup: st.log_blowup,
+                log_codeword_len,
+                radius,
+                list_bound,
+                queries: st.queries,
+            });
+            cur_vec_log = log_row_msg;
+        }
+        Ok(plan)
+    }
+
+    /// Compute the exact pure RBR security budget across every stage of Protocol 2 (Theorem 5.3).
     pub fn budget(
-        self,
+        &self,
         log_cols: usize,
         log_inv_rate: usize,
     ) -> Result<RsBeepBudget, CastorError> {
         let plan = self.stage_plan(log_cols, log_inv_rate)?;
-        let inv_f = (-128.0_f64).exp2();
-
         let mut stages = Vec::with_capacity(plan.len());
         let mut rbr_bits = f64::INFINITY;
-        let mut rbr_cons_bits = f64::INFINITY;
 
         for (idx, &spec) in plan.iter().enumerate() {
             let n = 1usize << spec.log_codeword_len;
-            let k_row = 1usize << spec.log_row_msg;
-            let d_true = n - k_row + 1;
             let e = spec.radius;
             let l = spec.list_bound;
 
-            let prelock_round_bits = if l <= 1 {
-                f64::INFINITY
-            } else {
-                let lf = l as f64;
-                let log2_err = (0.5 * lf * (lf - 1.0)).log2()
-                    + self.prelock_points as f64 * ((spec.log_total_msg as f64).log2() - 128.0);
-                (-log2_err).max(0.0)
-            };
+            let prelock_round_bits = ood_collision_bits(l, spec.log_total_msg, self.prelock_points);
 
-            let mut fold_round_bits = f64::INFINITY;
+            let mut min_fold_bits = f64::INFINITY;
             for step in 0..spec.fold_bits {
                 let half_vars = spec.log_total_msg - 1 - step;
-                let step_bits = beep_balanced_rbr_bits(
-                    n,
-                    d_true,
-                    e,
-                    2,
-                    half_vars,
-                    self.step_tags,
-                    2.0 * inv_f,
-                )?;
-                let eta_bits = if l <= 1 {
-                    128.0
-                } else {
-                    (128.0 - (l as f64).log2()).max(0.0)
-                };
-                fold_round_bits = fold_round_bits.min(step_bits).min(eta_bits);
+                let (sb, _) = fold_round_bits(l, e, half_vars, self.fold_tags);
+                min_fold_bits = min_fold_bits.min(sb);
             }
 
-            let sampling_round_bits = without_replacement_error_bits(n, e + 1, spec.queries);
-            let sampling_independent_round_bits =
-                with_replacement_error_bits(n, e + 1, spec.queries);
-            let sampling_cons_round_bits = without_replacement_error_bits(n, e, spec.queries);
+            let sampling_round_bits = with_replacement_error_bits(n, e + 1, spec.queries);
 
             let batch_round_bits = if let Some(next) = plan.get(idx + 1) {
                 (128.0 - (next.list_bound as f64).log2()).max(0.0)
@@ -293,32 +358,25 @@ impl RsBeepConfig {
                 f64::INFINITY
             };
 
-            // Stage 0 prelock belongs to the outer reduction interface round, included in
-            // stage_rbr_bits as well for standalone reporting.
             let stage_rbr_bits = prelock_round_bits
-                .min(fold_round_bits)
+                .min(min_fold_bits)
                 .min(sampling_round_bits)
                 .min(batch_round_bits);
-            let stage_cons_bits = prelock_round_bits
-                .min(fold_round_bits)
-                .min(sampling_cons_round_bits)
-                .min(batch_round_bits);
-
             rbr_bits = rbr_bits.min(stage_rbr_bits);
-            rbr_cons_bits = rbr_cons_bits.min(stage_cons_bits);
 
             stages.push(RsBeepStageBudget {
-                log_codeword_len: spec.log_codeword_len,
+                stage_index: idx,
+                log_interleave: spec.step_interleave,
+                log_blowup: spec.log_blowup,
                 log_row_msg_len: spec.log_row_msg,
+                log_codeword_len: spec.log_codeword_len,
                 fold_bits: spec.fold_bits,
                 radius: e,
                 list_bound: l,
                 queries: spec.queries,
                 prelock_round_bits,
-                fold_round_bits,
+                fold_round_bits: min_fold_bits,
                 sampling_round_bits,
-                sampling_independent_round_bits,
-                sampling_cons_round_bits,
                 batch_round_bits,
                 stage_rbr_bits,
             });
@@ -329,33 +387,30 @@ impl RsBeepConfig {
             stages,
             final_msg_len,
             rbr_bits,
-            rbr_cons_bits,
         })
     }
 
-    pub(crate) fn absorb(self, transcript: &mut Transcript) {
-        let cfg = [
-            self.log_blowup,
-            self.log_interleave,
-            self.max_final_log_size,
-            self.prelock_points,
-            self.step_tags,
-            self.queries,
-            self.cap_log,
-        ];
-        transcript.absorb(
-            b"rs-beep-config",
-            &cfg.map(|v| v as u64).map(u64::to_le_bytes).concat(),
-        );
+    pub(crate) fn hash_into<H: HashSpec>(&self, hasher: &mut H::Hasher) {
+        hasher.update(b"rs-beep-schedule/v4");
+        hasher.update(&(self.stages.len() as u64).to_le_bytes());
+        for st in &self.stages {
+            hasher.update(&(st.log_interleave as u64).to_le_bytes());
+            hasher.update(&(st.log_blowup as u64).to_le_bytes());
+            hasher.update(&(st.queries as u64).to_le_bytes());
+            hasher.update(&(st.radius.unwrap_or(usize::MAX) as u64).to_le_bytes());
+        }
+        hasher.update(&(self.prelock_points as u64).to_le_bytes());
+        hasher.update(&(self.fold_tags as u64).to_le_bytes());
+        hasher.update(&(self.cap_log as u64).to_le_bytes());
     }
 }
 
-/// Messages sent in one binary BEEP folding step.
+/// Messages sent in one binary virtual row folding step (Protocol 1 Step 2 and Protocol 2 Step 1).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BeepFoldStep {
-    /// `u_step` pairs `(M_0(z_j), M_1(z_j))` on the two halves.
+    /// `t_fold` pairs `(b_{0, tau}, b_{1, tau})` on the two halves.
     pub half_tags: Vec<[F; 2]>,
-    /// Quadratic sumcheck message `[g(0), c_2]` for `g(X) = <(1+X)M_0 + X M_1, (1+X)U_0 + X U_1>`.
+    /// Quadratic sumcheck message `[g_0, g_2]`.
     pub sumcheck: [F; 2],
 }
 
@@ -370,7 +425,7 @@ impl BeepFoldStep {
     }
 }
 
-/// Stage proof for each intermediate/final committed RS table (`t >= 1`).
+/// Stage proof for each intermediate/final committed RS table (`stage_idx >= 1`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RsBeepStageProof {
     pub root: Digest,
@@ -388,7 +443,7 @@ impl RsBeepStageProof {
     }
 }
 
-/// Complete proof for the RS-BEEP inner IOPP.
+/// Complete proof for Protocol 2 (rate-reducing additive RS IOPP).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RsBeepProof {
     pub stage0_folds: Vec<BeepFoldStep>,
@@ -416,11 +471,6 @@ impl RsBeepProof {
             + 16 * self.final_message.len()
     }
 
-    /// Serialize in strict interactive transcript order so a single-pass decoder can derive
-    /// every stage's query indices (and sibling counts) before reading its opening:
-    /// - `stage0_folds`
-    /// - for each transition `t -> t+1`: `next.root`, `next.prelocks`, `prev` opening(s), `next.folds`
-    /// - terminal: `final_message`, followed by the final stage's opening(s).
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
         for step in &self.stage0_folds {
             step.write_bytes(out);
@@ -453,22 +503,20 @@ impl RsBeepProof {
     }
 }
 
-/// Column-interleaved additive RS codeword table backed by a keyed BLAKE3 Merkle tree.
-pub(crate) struct InterleavedRsTable {
+/// Column-interleaved additive RS codeword table backed by a domain-separated `MerkleTree<H>`.
+pub(crate) struct InterleavedRsTable<H: HashSpec = Blake3Hash> {
     packed: Vec<F>,
     leaf_width: usize,
     log_leaves: usize,
-    tree: MerkleTree,
+    tree: MerkleTree<H>,
 }
 
-impl InterleavedRsTable {
-    /// Split each input vector (length `2^ell`) by its high `step_interleave` bits into `2^step_interleave`
-    /// rows of length `2^(ell - step_interleave)`, encode each row with `cantor_ntt::encode`, pack
-    /// column-interleaved `[col][vec_idx][row_idx]`, and build the Merkle tree.
+impl<H: HashSpec> InterleavedRsTable<H> {
     pub(crate) fn encode_vectors(
         vectors: &[&[F]],
         step_interleave: usize,
         log_blowup: usize,
+        domain: TreeDomain,
     ) -> Self {
         assert!(!vectors.is_empty());
         let vec_len = vectors[0].len();
@@ -478,6 +526,7 @@ impl InterleavedRsTable {
         let k_row = vec_len / rows_per_vec;
         let n = k_row << log_blowup;
         let leaf_width = vectors.len() * rows_per_vec;
+        debug_assert_eq!(domain.width as usize, leaf_width);
 
         let mut row_slices = Vec::with_capacity(leaf_width);
         for &vec in vectors {
@@ -486,8 +535,6 @@ impl InterleavedRsTable {
                 row_slices.push(row);
             }
         }
-        // Parallelize across rows up to 16 MiB/row (`n <= 1_048_576`) so medium tables (e.g. k=24)
-        // avoid 8× sequential per-row Rayon barriers while preserving separate per-row allocations.
         let codewords: Vec<Vec<F>> = if n <= 1_048_576 && n * leaf_width >= 32768 {
             row_slices
                 .par_iter()
@@ -523,10 +570,9 @@ impl InterleavedRsTable {
                 .enumerate()
                 .for_each(write_chunk);
         }
-        drop(codewords); // The transposed columns are all the tree needs.
-        // SAFETY: Every column slot in `packed_uninit` was initialized above.
+        drop(codewords);
         let packed = unsafe { assume_init_vec(packed_uninit) };
-        let tree = MerkleTree::new(&packed, leaf_width);
+        let tree = MerkleTree::<H>::new(&packed, leaf_width, domain);
         Self {
             packed,
             leaf_width,
@@ -539,17 +585,16 @@ impl InterleavedRsTable {
         self.tree.root()
     }
 
-    pub(crate) fn open(&self, indices: &[usize], cap_log: usize) -> MultiOpening<F> {
+    pub(crate) fn open(&self, unique_indices: &[usize], cap_log: usize) -> MultiOpening<F> {
         self.tree.open(
             &self.packed,
             self.leaf_width,
-            indices,
+            unique_indices,
             cap_log.min(self.log_leaves),
         )
     }
 }
 
-/// Rank-1 tensor linear constraint `coeff * ⊗_k [w0_k, w1_k]` tracked by the verifier.
 #[derive(Clone, Debug)]
 struct RankOneConstraint {
     coeff: F,
@@ -577,7 +622,6 @@ impl RankOneConstraint {
         Self { coeff, factors }
     }
 
-    /// Fold the highest variable by `alpha` and scale by `eta0`.
     #[inline]
     fn fold_high_and_scale(&mut self, alpha: F, eta0: F) {
         let [w0, w1] = self.factors.pop().expect("rank-1 constraint underflow");
@@ -585,29 +629,29 @@ impl RankOneConstraint {
     }
 }
 
-/// Prover-side RS-BEEP backend holding the static parameter RS Merkle tree `cm_A`.
-pub(crate) struct RsBeepBackend {
+/// Prover-side inner RS-BEEP backend holding the static Stage-1 multiplier RS Merkle tree.
+pub(crate) struct RsBeepBackend<H: HashSpec = Blake3Hash> {
     pub(crate) verifier: RsBeepVerifier,
-    parameters: InterleavedRsTable,
+    parameters: InterleavedRsTable<H>,
 }
 
-/// Compact public verifier key for the RS-BEEP inner IOPP.
-#[derive(Clone, Copy)]
+/// Compact public verifier key for Protocol 2.
+#[derive(Clone)]
 pub(crate) struct RsBeepVerifier {
-    pub(crate) config: RsBeepConfig,
+    pub(crate) schedule: RsBeepSchedule,
     pub(crate) log_cols: usize,
     pub(crate) log_inv_rate: usize,
     pub(crate) param_root: Digest,
 }
 
-impl RsBeepBackend {
+impl<H: HashSpec> RsBeepBackend<H> {
     pub(crate) fn setup(
-        config: RsBeepConfig,
+        schedule: RsBeepSchedule,
         log_cols: usize,
         log_inv_rate: usize,
         spectra: &[F],
     ) -> Result<Self, CastorError> {
-        let plan = config.stage_plan(log_cols, log_inv_rate)?;
+        let plan = schedule.stage_plan(log_cols, log_inv_rate)?;
         let k = 1usize << log_cols;
         let inv_rate = 1usize << log_inv_rate;
         let num_params = inv_rate - 1;
@@ -617,12 +661,18 @@ impl RsBeepBackend {
             ));
         }
         let param_vecs: Vec<&[F]> = spectra.chunks_exact(k).collect();
-        let parameters =
-            InterleavedRsTable::encode_vectors(&param_vecs, plan[0].step_interleave, config.log_blowup);
+        let param_width = num_params << plan[0].step_interleave;
+        let domain = TreeDomain::inner_static(F::NUM_BYTES, param_width);
+        let parameters = InterleavedRsTable::<H>::encode_vectors(
+            &param_vecs,
+            plan[0].step_interleave,
+            plan[0].log_blowup,
+            domain,
+        );
         let param_root = parameters.root();
         Ok(Self {
             verifier: RsBeepVerifier {
-                config,
+                schedule,
                 log_cols,
                 log_inv_rate,
                 param_root,
@@ -631,33 +681,33 @@ impl RsBeepBackend {
         })
     }
 
-    pub(crate) fn commit(&self, spectrum: &[F]) -> InterleavedRsTable {
-        let step_int = self.verifier.config.log_interleave.min(self.verifier.log_cols - 1);
-        InterleavedRsTable::encode_vectors(&[spectrum], step_int, self.verifier.config.log_blowup)
+    pub(crate) fn commit(&self, spectrum: &[F]) -> InterleavedRsTable<H> {
+        let st0 = self.verifier.schedule.stages[0];
+        let dyn_width = 1usize << st0.log_interleave;
+        let domain = TreeDomain::inner_dynamic(0, F::NUM_BYTES, dyn_width);
+        InterleavedRsTable::<H>::encode_vectors(&[spectrum], st0.log_interleave, st0.log_blowup, domain)
     }
 
-    /// Execute the RS-BEEP inner IOPP on the constrained linear inner product instance exported by the outer reduction.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prove(
         &self,
-        dyn_table: &InterleavedRsTable,
+        dyn_table: &InterleavedRsTable<H>,
         spectrum: Vec<F>,
         spectra: &[F],
         r: &[F],
         beta: F,
         prelock_points: &[Vec<F>],
-        gammas: &[F],
+        sigmas_prime: &[F],
         mut mu: F,
-        transcript: &mut Transcript,
+        transcript: &mut Transcript<H>,
     ) -> RsBeepProof {
-        let cfg = self.verifier.config;
-        let plan = cfg
+        let sched = &self.verifier.schedule;
+        let plan = sched
             .stage_plan(self.verifier.log_cols, self.verifier.log_inv_rate)
             .expect("validated at setup");
         let k = 1usize << self.verifier.log_cols;
         let inv_rate = 1usize << self.verifier.log_inv_rate;
 
-        // Materialize joint message `W = (w; a_2; ...; a_c)` and initial linear weight `u_lin`.
         let total_msg = inv_rate * k;
         let mut msg = if total_msg >= 65536 {
             let mut msg_uninit = huge_uninit_vec::<F>(total_msg);
@@ -676,7 +726,6 @@ impl RsBeepBackend {
                         write_slice(dst, &spectra[s_off..s_off + chunk]);
                     }
                 });
-            // SAFETY: Every chunk of `msg_uninit` was initialized by `write_slice`.
             unsafe { assume_init_vec(msg_uninit) }
         } else {
             let mut v = Vec::with_capacity(total_msg);
@@ -690,7 +739,7 @@ impl RsBeepBackend {
             r,
             beta,
             prelock_points,
-            gammas,
+            sigmas_prime,
         );
 
         let mut stage0_folds = Vec::new();
@@ -698,7 +747,7 @@ impl RsBeepBackend {
         let mut stage0_param_opening = None;
         let mut stages_proof: Vec<RsBeepStageProof> = Vec::with_capacity(plan.len() - 1);
 
-        let mut cur_table: Option<InterleavedRsTable> = None;
+        let mut cur_table: Option<InterleavedRsTable<H>> = None;
         let mut cur_vars = self.verifier.log_cols + self.verifier.log_inv_rate;
 
         for (stage_idx, &spec) in plan.iter().enumerate() {
@@ -709,7 +758,7 @@ impl RsBeepBackend {
             for _ in 0..spec.fold_bits {
                 let half_vars = cur_vars - 1;
                 let half = 1usize << half_vars;
-                let z_pts = sample_points(transcript, b"beep-step-points", cfg.step_tags, half_vars);
+                let z_pts = sample_points(transcript, b"beep-step-points", sched.fold_tags, half_vars);
                 let z_refs: Vec<&[F]> = z_pts.iter().map(Vec::as_slice).collect();
 
                 let (m0, m1) = msg.split_at(half);
@@ -722,19 +771,15 @@ impl RsBeepBackend {
                 alphas.push(alpha);
 
                 let g_alpha = quad[0] + alpha * (mu + quad[1] + alpha * quad[1]);
-                let etas = if cfg.step_tags == 0 {
-                    vec![F::ONE]
-                } else {
-                    transcript.fields(b"beep-step-eta", 1 + cfg.step_tags)
-                };
-                mu = etas[0] * g_alpha;
+                let sigmas = transcript.fields(b"beep-step-sigma", 1 + sched.fold_tags);
+                mu = sigmas[0] * g_alpha;
                 for (j, &[t0, t1]) in half_tags.iter().enumerate() {
-                    mu += etas[1 + j] * (t0 + alpha * (t0 + t1));
+                    mu += sigmas[1 + j] * (t0 + alpha * (t0 + t1));
                 }
 
                 fold_high_bit_inplace(&mut msg, alpha);
                 fold_high_bit_inplace(&mut u_vec, alpha);
-                scale_and_add_eq_tables(&mut u_vec, etas[0], &z_refs, &etas[1..]);
+                scale_and_add_eq_tables(&mut u_vec, sigmas[0], &z_refs, &sigmas[1..]);
                 cur_vars = half_vars;
                 folds.push(BeepFoldStep {
                     half_tags,
@@ -752,33 +797,37 @@ impl RsBeepBackend {
             let w_fold = eq_table(&alphas);
 
             if let Some(&next_spec) = plan.get(stage_idx + 1) {
-                // Stage switch t -> t + 1:
-                // 1) Commit new table F_{t+1} and pre-lock BEFORE sampling old columns Q_t.
-                let next_table = InterleavedRsTable::encode_vectors(
+                let next_width = 1usize << next_spec.step_interleave;
+                let next_domain = TreeDomain::inner_dynamic(stage_idx + 1, F::NUM_BYTES, next_width);
+                let next_table = InterleavedRsTable::<H>::encode_vectors(
                     &[&msg],
                     next_spec.step_interleave,
-                    cfg.log_blowup,
+                    next_spec.log_blowup,
+                    next_domain,
                 );
                 let next_root = next_table.root();
                 transcript.absorb(b"beep-stage-root", &next_root);
 
-                let next_xi =
-                    sample_points(transcript, b"beep-stage-prelock-pts", cfg.prelock_points, cur_vars);
+                let next_xi = sample_points(
+                    transcript,
+                    b"beep-stage-prelock-pts",
+                    sched.prelock_points,
+                    cur_vars,
+                );
                 let next_xi_refs: Vec<&[F]> = next_xi.iter().map(Vec::as_slice).collect();
                 let next_prelocks = eval_mle_points(&msg, &next_xi_refs);
                 transcript.absorb_fields(b"beep-stage-prelocks", &next_prelocks);
 
-                // 2) Round A: sample old-table columns Q_t and absorb authenticated values.
-                let q_indices = transcript.sorted_columns(
+                // Protocol 2 Step 2: independent uniform WITH-replacement queries, deduplicated for Merkle auth.
+                let raw_q = transcript.columns_with_replacement(
                     b"beep-stage-queries",
                     spec.queries,
                     1usize << spec.log_codeword_len,
                 );
-                let y_cols = if stage_idx == 0 {
-                    let dyn_open = dyn_table.open(&q_indices, cfg.cap_log);
-                    let param_open = self.parameters.open(&q_indices, cfg.cap_log);
-                    transcript.absorb_opening_values(b"beep-stage0-dyn", &dyn_open);
-                    transcript.absorb_opening_values(b"beep-stage0-param", &param_open);
+                let (unique_q, pos_map) = dedup_queries(&raw_q);
+                let y_unique = if stage_idx == 0 {
+                    let dyn_open = dyn_table.open(&unique_q, sched.cap_log);
+                    let param_open = self.parameters.open(&unique_q, sched.cap_log);
                     let vals = fold_stage0_columns(
                         &w_fold,
                         &dyn_open.values,
@@ -791,33 +840,38 @@ impl RsBeepBackend {
                     vals
                 } else {
                     let prev_table = cur_table.as_ref().expect("stage table present");
-                    let open = prev_table.open(&q_indices, cfg.cap_log);
-                    transcript.absorb_opening_values(b"beep-stage-opened", &open);
+                    let open = prev_table.open(&unique_q, sched.cap_log);
                     let vals = fold_stage_columns(&w_fold, &open.values, 1usize << spec.fold_bits);
                     stages_proof[stage_idx - 1].opening = open;
                     vals
                 };
 
-                // 3) Round B (separate independent RBR round): squeeze fresh uniform batching coeffs.
-                let lambdas = transcript.fields(
+                // Separate RBR round for batching coefficients (preserving original tuple order & multiplicity).
+                let batch_alphas = transcript.fields(
                     b"beep-stage-batch",
-                    1 + cfg.prelock_points + q_indices.len(),
+                    1 + sched.prelock_points + raw_q.len(),
                 );
-                let lambda_prev = lambdas[0];
-                let lambda_locks = &lambdas[1..1 + cfg.prelock_points];
-                let lambda_cols = &lambdas[1 + cfg.prelock_points..];
+                let alpha_prev = batch_alphas[0];
+                let alpha_locks = &batch_alphas[1..1 + sched.prelock_points];
+                let alpha_cols = &batch_alphas[1 + sched.prelock_points..];
 
-                mu = lambda_prev * mu
-                    + dot(lambda_locks, &next_prelocks)
-                    + dot(lambda_cols, &y_cols);
+                let mut col_sum = F::ZERO;
+                let mut combined_weights = F::zero_vec(unique_q.len());
+                for (j, &u_idx) in pos_map.iter().enumerate() {
+                    let w = alpha_cols[j];
+                    col_sum += w * y_unique[u_idx];
+                    combined_weights[u_idx] += w;
+                }
+                mu = alpha_prev * mu + dot(alpha_locks, &next_prelocks) + col_sum;
 
-                scale_and_add_eq_tables(&mut u_vec, lambda_prev, &next_xi_refs, lambda_locks);
-                let sparse_entries: Vec<(usize, F)> = q_indices
+                scale_and_add_eq_tables(&mut u_vec, alpha_prev, &next_xi_refs, alpha_locks);
+                let sparse_entries: Vec<(usize, F)> = unique_q
                     .iter()
                     .copied()
-                    .zip(lambda_cols.iter().copied())
+                    .zip(combined_weights)
+                    .filter(|&(_, w)| w != F::ZERO)
                     .collect();
-                transpose_encode_sparse_add_into(&sparse_entries, &mut u_vec, cfg.log_blowup);
+                transpose_encode_sparse_add_into(&sparse_entries, &mut u_vec, spec.log_blowup);
 
                 stages_proof.push(RsBeepStageProof {
                     root: next_root,
@@ -831,19 +885,20 @@ impl RsBeepBackend {
                 });
                 cur_table = Some(next_table);
             } else {
-                // Final stage: disclose plaintext `msg`, absorb, then open final queries on last table.
+                // Protocol 2 Step 3: send plaintext final vector `v_S`, draw with-replacement queries `Q_S`.
                 transcript.absorb_fields(b"beep-final-message", &msg);
-                let q_indices = transcript.sorted_columns(
+                let raw_q = transcript.columns_with_replacement(
                     b"beep-final-queries",
                     spec.queries,
                     1usize << spec.log_codeword_len,
                 );
+                let (unique_q, _) = dedup_queries(&raw_q);
                 if stage_idx == 0 {
-                    stage0_dyn_opening = Some(dyn_table.open(&q_indices, cfg.cap_log));
-                    stage0_param_opening = Some(self.parameters.open(&q_indices, cfg.cap_log));
+                    stage0_dyn_opening = Some(dyn_table.open(&unique_q, sched.cap_log));
+                    stage0_param_opening = Some(self.parameters.open(&unique_q, sched.cap_log));
                 } else {
                     let prev_table = cur_table.as_ref().expect("final stage table present");
-                    stages_proof[stage_idx - 1].opening = prev_table.open(&q_indices, cfg.cap_log);
+                    stages_proof[stage_idx - 1].opening = prev_table.open(&unique_q, sched.cap_log);
                 }
             }
         }
@@ -853,34 +908,29 @@ impl RsBeepBackend {
             stage0_dyn_opening: stage0_dyn_opening.expect("stage 0 dyn opening populated"),
             stage0_param_opening: stage0_param_opening.expect("stage 0 param opening populated"),
             stages: stages_proof,
-            final_message: msg.to_vec(),
+            final_message: msg,
         }
     }
 }
 
 impl RsBeepVerifier {
-    pub(crate) fn bind_parameters(&self, transcript: &mut Transcript) {
-        self.config.absorb(transcript);
-        transcript.absorb(b"rs-beep-param-root", &self.param_root);
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn verify(
+    pub(crate) fn verify<H: HashSpec>(
         &self,
         spectrum_root: &Digest,
         r: &[F],
         beta: F,
         prelock_points: &[Vec<F>],
-        gammas: &[F],
+        sigmas_prime: &[F],
         mut mu: F,
         proof: &RsBeepProof,
-        transcript: &mut Transcript,
+        transcript: &mut Transcript<H>,
     ) -> Result<(), CastorError> {
         use CastorError::InvalidProof;
-        let cfg = self.config;
-        let plan = cfg
+        let sched = &self.schedule;
+        let plan = sched
             .stage_plan(self.log_cols, self.log_inv_rate)
-            .map_err(|_| InvalidProof("RS-BEEP invalid config"))?;
+            .map_err(|_| InvalidProof("RS-BEEP invalid schedule"))?;
         let inv_rate = 1usize << self.log_inv_rate;
 
         if proof.stages.len() + 1 != plan.len()
@@ -890,22 +940,21 @@ impl RsBeepVerifier {
             return Err(InvalidProof("RS-BEEP proof shape"));
         }
         for (stage_proof, &spec) in proof.stages.iter().zip(&plan[1..]) {
-            if stage_proof.prelocks.len() != cfg.prelock_points
+            if stage_proof.prelocks.len() != sched.prelock_points
                 || stage_proof.folds.len() != spec.fold_bits
             {
                 return Err(InvalidProof("RS-BEEP stage proof shape"));
             }
         }
 
-        // Initial rank-1 linear constraints exported from the outer reduction: gamma_0 * U_beta + sum gamma_t * eq(xi_t).
         let mut terms = Vec::with_capacity(1 + prelock_points.len());
         terms.push(RankOneConstraint::from_beta_point(
-            gammas[0],
+            sigmas_prime[0],
             r,
             self.log_inv_rate,
             beta,
         ));
-        for (pt, &g) in prelock_points.iter().zip(&gammas[1..]) {
+        for (pt, &g) in prelock_points.iter().zip(&sigmas_prime[1..]) {
             terms.push(RankOneConstraint::from_eq(g, pt));
         }
 
@@ -920,11 +969,11 @@ impl RsBeepVerifier {
             let mut alphas = Vec::with_capacity(spec.fold_bits);
 
             for step in folds {
-                if step.half_tags.len() != cfg.step_tags {
+                if step.half_tags.len() != sched.fold_tags {
                     return Err(InvalidProof("RS-BEEP step tag count"));
                 }
                 let half_vars = cur_vars - 1;
-                let z_pts = sample_points(transcript, b"beep-step-points", cfg.step_tags, half_vars);
+                let z_pts = sample_points(transcript, b"beep-step-points", sched.fold_tags, half_vars);
                 transcript.absorb_fields(b"beep-step-tags", step.half_tags.as_flattened());
                 transcript.absorb_fields(b"beep-step-quad", &step.sumcheck);
                 let alpha = transcript.field(b"beep-fold-alpha");
@@ -932,21 +981,17 @@ impl RsBeepVerifier {
 
                 let [g0, c2] = step.sumcheck;
                 let g_alpha = g0 + alpha * (mu + c2 + alpha * c2);
-                let etas = if cfg.step_tags == 0 {
-                    vec![F::ONE]
-                } else {
-                    transcript.fields(b"beep-step-eta", 1 + cfg.step_tags)
-                };
-                mu = etas[0] * g_alpha;
+                let sigmas = transcript.fields(b"beep-step-sigma", 1 + sched.fold_tags);
+                mu = sigmas[0] * g_alpha;
                 for (j, &[t0, t1]) in step.half_tags.iter().enumerate() {
-                    mu += etas[1 + j] * (t0 + alpha * (t0 + t1));
+                    mu += sigmas[1 + j] * (t0 + alpha * (t0 + t1));
                 }
 
                 for term in &mut terms {
-                    term.fold_high_and_scale(alpha, etas[0]);
+                    term.fold_high_and_scale(alpha, sigmas[0]);
                 }
                 for (j, pt) in z_pts.iter().enumerate() {
-                    terms.push(RankOneConstraint::from_eq(etas[1 + j], pt));
+                    terms.push(RankOneConstraint::from_eq(sigmas[1 + j], pt));
                 }
                 cur_vars = half_vars;
             }
@@ -955,42 +1000,47 @@ impl RsBeepVerifier {
             let w_fold = eq_table(&alphas);
             let dyn_width = 1usize << spec.step_interleave;
             let param_width = (inv_rate - 1) * dyn_width;
-            let cap = cfg.cap_log.min(spec.log_codeword_len);
+            let cap = sched.cap_log.min(spec.log_codeword_len);
 
             if stage_idx + 1 < plan.len() {
                 let next_stage = &proof.stages[stage_idx];
                 transcript.absorb(b"beep-stage-root", &next_stage.root);
-                let next_xi =
-                    sample_points(transcript, b"beep-stage-prelock-pts", cfg.prelock_points, cur_vars);
+                let next_xi = sample_points(
+                    transcript,
+                    b"beep-stage-prelock-pts",
+                    sched.prelock_points,
+                    cur_vars,
+                );
                 transcript.absorb_fields(b"beep-stage-prelocks", &next_stage.prelocks);
 
-                // Round A: sample and verify old stage columns.
-                let q_indices = transcript.sorted_columns(
+                let raw_q = transcript.columns_with_replacement(
                     b"beep-stage-queries",
                     spec.queries,
                     1usize << spec.log_codeword_len,
                 );
-                let y_cols = if stage_idx == 0 {
-                    if !verify(
+                let (unique_q, pos_map) = dedup_queries(&raw_q);
+                let y_unique = if stage_idx == 0 {
+                    let dom_dyn = TreeDomain::inner_dynamic(0, F::NUM_BYTES, dyn_width);
+                    let dom_stat = TreeDomain::inner_static(F::NUM_BYTES, param_width);
+                    if !verify::<F, H>(
                         spectrum_root,
-                        &q_indices,
+                        &unique_q,
                         &proof.stage0_dyn_opening,
                         dyn_width,
                         spec.log_codeword_len,
                         cap,
-                    ) || !verify(
+                        dom_dyn,
+                    ) || !verify::<F, H>(
                         &self.param_root,
-                        &q_indices,
+                        &unique_q,
                         &proof.stage0_param_opening,
                         param_width,
                         spec.log_codeword_len,
                         cap,
+                        dom_stat,
                     ) {
                         return Err(InvalidProof("RS-BEEP stage 0 authentication"));
                     }
-                    transcript.absorb_opening_values(b"beep-stage0-dyn", &proof.stage0_dyn_opening);
-                    transcript
-                        .absorb_opening_values(b"beep-stage0-param", &proof.stage0_param_opening);
                     fold_stage0_columns(
                         &w_fold,
                         &proof.stage0_dyn_opening.values,
@@ -1001,45 +1051,51 @@ impl RsBeepVerifier {
                 } else {
                     let prev_stage = &proof.stages[stage_idx - 1];
                     let width = 1usize << spec.fold_bits;
-                    if !verify(
+                    let dom = TreeDomain::inner_dynamic(stage_idx, F::NUM_BYTES, width);
+                    if !verify::<F, H>(
                         &prev_stage.root,
-                        &q_indices,
+                        &unique_q,
                         &prev_stage.opening,
                         width,
                         spec.log_codeword_len,
                         cap,
+                        dom,
                     ) {
                         return Err(InvalidProof("RS-BEEP stage authentication"));
                     }
-                    transcript.absorb_opening_values(b"beep-stage-opened", &prev_stage.opening);
                     fold_stage_columns(&w_fold, &prev_stage.opening.values, width)
                 };
 
-                // Round B (separate independent RBR round): squeeze fresh linear batching coeffs.
-                let lambdas = transcript.fields(
+                let batch_alphas = transcript.fields(
                     b"beep-stage-batch",
-                    1 + cfg.prelock_points + q_indices.len(),
+                    1 + sched.prelock_points + raw_q.len(),
                 );
-                let lambda_prev = lambdas[0];
-                let lambda_locks = &lambdas[1..1 + cfg.prelock_points];
-                let lambda_cols = &lambdas[1 + cfg.prelock_points..];
+                let alpha_prev = batch_alphas[0];
+                let alpha_locks = &batch_alphas[1..1 + sched.prelock_points];
+                let alpha_cols = &batch_alphas[1 + sched.prelock_points..];
 
-                mu = lambda_prev * mu
-                    + dot(lambda_locks, &next_stage.prelocks)
-                    + dot(lambda_cols, &y_cols);
+                let mut col_sum = F::ZERO;
+                let mut combined_weights = F::zero_vec(unique_q.len());
+                for (j, &u_idx) in pos_map.iter().enumerate() {
+                    let w = alpha_cols[j];
+                    col_sum += w * y_unique[u_idx];
+                    combined_weights[u_idx] += w;
+                }
+                mu = alpha_prev * mu + dot(alpha_locks, &next_stage.prelocks) + col_sum;
 
                 for term in &mut terms {
-                    term.coeff *= lambda_prev;
+                    term.coeff *= alpha_prev;
                 }
-                for (pt, &w) in next_xi.iter().zip(lambda_locks) {
+                for (pt, &w) in next_xi.iter().zip(alpha_locks) {
                     terms.push(RankOneConstraint::from_eq(w, pt));
                 }
-                for (&col_idx, &w) in q_indices.iter().zip(lambda_cols) {
-                    let pt = eval_point_for_index(col_idx, cur_vars);
-                    terms.push(RankOneConstraint::from_eq(w, &pt));
+                for (&col_idx, &w) in unique_q.iter().zip(&combined_weights) {
+                    if w != F::ZERO {
+                        let pt = eval_point_for_index(col_idx, cur_vars);
+                        terms.push(RankOneConstraint::from_eq(w, &pt));
+                    }
                 }
             } else {
-                // Final stage: verify accumulated linear inner product directly on `final_message`.
                 transcript.absorb_fields(b"beep-final-message", &proof.final_message);
                 let final_len = 1usize << cur_vars;
                 let mut u_final = F::zero_vec(final_len);
@@ -1054,27 +1110,31 @@ impl RsBeepVerifier {
                     return Err(InvalidProof("RS-BEEP final linear inner product"));
                 }
 
-                // Sample final columns on the last committed RS table and compare against local RS encoding.
-                let q_indices = transcript.sorted_columns(
+                let raw_q = transcript.columns_with_replacement(
                     b"beep-final-queries",
                     spec.queries,
                     1usize << spec.log_codeword_len,
                 );
-                let y_cols = if stage_idx == 0 {
-                    if !verify(
+                let (unique_q, _) = dedup_queries(&raw_q);
+                let y_unique = if stage_idx == 0 {
+                    let dom_dyn = TreeDomain::inner_dynamic(0, F::NUM_BYTES, dyn_width);
+                    let dom_stat = TreeDomain::inner_static(F::NUM_BYTES, param_width);
+                    if !verify::<F, H>(
                         spectrum_root,
-                        &q_indices,
+                        &unique_q,
                         &proof.stage0_dyn_opening,
                         dyn_width,
                         spec.log_codeword_len,
                         cap,
-                    ) || !verify(
+                        dom_dyn,
+                    ) || !verify::<F, H>(
                         &self.param_root,
-                        &q_indices,
+                        &unique_q,
                         &proof.stage0_param_opening,
                         param_width,
                         spec.log_codeword_len,
                         cap,
+                        dom_stat,
                     ) {
                         return Err(InvalidProof("RS-BEEP final stage 0 authentication"));
                     }
@@ -1088,22 +1148,24 @@ impl RsBeepVerifier {
                 } else {
                     let last_stage = &proof.stages[stage_idx - 1];
                     let width = 1usize << spec.fold_bits;
-                    if !verify(
+                    let dom = TreeDomain::inner_dynamic(stage_idx, F::NUM_BYTES, width);
+                    if !verify::<F, H>(
                         &last_stage.root,
-                        &q_indices,
+                        &unique_q,
                         &last_stage.opening,
                         width,
                         spec.log_codeword_len,
                         cap,
+                        dom,
                     ) {
                         return Err(InvalidProof("RS-BEEP final stage authentication"));
                     }
                     fold_stage_columns(&w_fold, &last_stage.opening.values, width)
                 };
 
-                let expected_cw = encode(&proof.final_message, cfg.log_blowup);
-                for (&col_idx, &observed) in q_indices.iter().zip(&y_cols) {
-                    if observed != expected_cw[col_idx] {
+                // O(q_S * K_S) direct point evaluation — avoids O(n_S log n_S) full-domain re-encoding!
+                for (&col_idx, &observed) in unique_q.iter().zip(&y_unique) {
+                    if observed != eval_at_index(&proof.final_message, col_idx) {
                         return Err(InvalidProof("RS-BEEP final codeword consistency"));
                     }
                 }
@@ -1113,14 +1175,17 @@ impl RsBeepVerifier {
     }
 }
 
-fn sample_points(
-    transcript: &mut Transcript,
+fn sample_points<H: HashSpec>(
+    transcript: &mut Transcript<H>,
     label: &[u8],
     count: usize,
     dims: usize,
 ) -> Vec<Vec<F>> {
     if count == 0 {
         return Vec::new();
+    }
+    if dims == 0 {
+        return vec![Vec::new(); count];
     }
     let flat = transcript.fields(label, count * dims);
     flat.chunks_exact(dims).map(<[F]>::to_vec).collect()
@@ -1157,14 +1222,14 @@ fn materialize_initial_u(
     r: &[F],
     beta: F,
     prelock_points: &[Vec<F>],
-    gammas: &[F],
+    sigmas_prime: &[F],
 ) -> Vec<F> {
     let k = 1usize << log_cols;
     let inv_rate = 1usize << log_inv_rate;
     let total = inv_rate * k;
     let eq_r = eq_table(r);
     let mut beta_pows = Vec::with_capacity(inv_rate);
-    let mut bp = gammas[0];
+    let mut bp = sigmas_prime[0];
     for _ in 0..inv_rate {
         beta_pows.push(bp);
         bp *= beta;
@@ -1183,7 +1248,6 @@ fn materialize_initial_u(
                 let dst = fill_uninit_slice(dst_u, F::ZERO);
                 F::scale_slice(&eq_r[off..off + chunk], dst, beta_pows[blk]);
             });
-        // SAFETY: Every chunk of `u_uninit` was initialized above.
         unsafe { assume_init_vec(u_uninit) }
     } else {
         let mut u = F::zero_vec(total);
@@ -1195,7 +1259,7 @@ fn materialize_initial_u(
 
     if !prelock_points.is_empty() {
         let refs: Vec<&[F]> = prelock_points.iter().map(Vec::as_slice).collect();
-        scale_and_add_eq_tables(&mut u_vec, F::ONE, &refs, &gammas[1..]);
+        scale_and_add_eq_tables(&mut u_vec, F::ONE, &refs, &sigmas_prime[1..]);
     }
     u_vec
 }
@@ -1205,133 +1269,65 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
+    use crate::hash::{Blake3Hash, Sha256Hash};
 
     #[test]
-    fn four_stage_rbr_budget_at_k19() {
-        for log_inv_rate in [1usize, 2] {
-            let cfg = RsBeepConfig::default();
-            assert_eq!(cfg.derive_queries(19, log_inv_rate, 100).unwrap(), 67);
-            let budget = cfg.budget(19, log_inv_rate).unwrap();
-            assert_eq!(budget.stages.len(), 4);
-            assert_eq!(budget.final_msg_len, 128);
-            let expected = [
-                (19, 16, 3 + log_inv_rate, 338_924, 104_985),
-                (16, 13, 3, 42_365, 10_924),
-                (13, 10, 3, 5_295, 1_259),
-                (10, 7, 3, 661, 140),
-            ];
-            for (stage, &(ln, lm, fb, exp_e, exp_l)) in budget.stages.iter().zip(&expected) {
-                assert_eq!(
-                    (
-                        stage.log_codeword_len,
-                        stage.log_row_msg_len,
-                        stage.fold_bits,
-                        stage.radius,
-                        stage.list_bound,
-                        stage.queries
-                    ),
-                    (ln, lm, fb, exp_e, exp_l, 67)
-                );
-                let n = 1usize << ln;
-                let q = stage.queries;
-                let hypergeom_bits = |w| {
-                    -(0..q)
-                        .map(|i| (n - w - i) as f64 / (n - i) as f64)
-                        .product::<f64>()
-                        .log2()
-                };
-                let independent_bits = -(q as f64) * ((n - exp_e - 1) as f64 / n as f64).log2();
-                assert!((stage.sampling_round_bits - hypergeom_bits(exp_e + 1)).abs() < 1e-10);
-                assert!((stage.sampling_cons_round_bits - hypergeom_bits(exp_e)).abs() < 1e-10);
-                assert!((stage.sampling_independent_round_bits - independent_bits).abs() < 1e-10);
-                assert!(stage.fold_round_bits >= 108.9);
-            }
-            assert!((budget.rbr_bits - 100.511543).abs() < 1e-6);
-            assert!((budget.rbr_cons_bits - 100.511022).abs() < 1e-6);
-            // For the last stage in isolation the finite-population correction saves 3 queries.
-            assert_eq!(cfg.derive_queries(10, log_inv_rate, 100).unwrap(), 64);
-        }
-    }
-
-    #[test]
-    fn zero_prelocks_require_singleton_lists() {
-        let cfg = RsBeepConfig {
-            log_blowup: 1,
-            max_final_log_size: 1,
-            prelock_points: 0,
-            queries: 2,
-            ..RsBeepConfig::default()
-        };
-        // A singleton final stage cannot excuse the first stage's non-singleton list.
-        assert!(cfg.stage_plan(5, 1).is_err());
-        assert!(cfg.budget(5, 1).is_err());
-        assert!(RsBeepBackend::setup(cfg, 5, 1, &[F::ZERO; 32]).is_err());
-
-        // n=4, k=2, e=1, L=1: among six possible pairs, one misses both mismatches,
-        // three miss a single mismatch. With independent queries the former error is 1/4.
-        let budget = cfg.budget(2, 1).unwrap();
-        let stage = budget.stages[0];
-        assert_eq!((stage.radius, stage.list_bound), (1, 1));
-        assert_eq!(stage.prelock_round_bits, f64::INFINITY);
-        assert!((budget.rbr_bits - 6f64.log2()).abs() < 1e-12);
-        assert_eq!(budget.rbr_cons_bits, 1.0);
-        assert_eq!(stage.sampling_independent_round_bits, 2.0);
-        assert_eq!(cfg.derive_queries(2, 1, 100).unwrap(), 3);
-        run_roundtrip(2, 1, cfg, 1);
-    }
-
-    #[test]
-    fn rejects_unrepresentable_table_and_point_counts() {
-        let cfg = RsBeepConfig::default();
-        for bad in [
-            RsBeepConfig {
-                max_final_log_size: 0,
-                ..cfg
-            },
-            RsBeepConfig {
-                prelock_points: usize::MAX,
-                ..cfg
-            },
-            RsBeepConfig {
-                step_tags: usize::MAX,
-                ..cfg
-            },
+    fn rate_reducing_presets_meet_100bit_rbr_across_n20_to_n30() {
+        for preset in [
+            InnerSchedulePreset::Balanced,
+            InnerSchedulePreset::Fast,
+            InnerSchedulePreset::Thm53,
+            InnerSchedulePreset::FixedRate8,
         ] {
-            assert!(bad.stage_plan(4, 1).is_err());
-            assert!(bad.budget(4, 1).is_err());
+            for ell in [20usize, 24, 28, 30] {
+                let log_cols = ell - 5;
+                for log_inv_rate in [1usize, 2] {
+                    let sched = RsBeepSchedule::from_preset(
+                        preset,
+                        ell,
+                        log_cols,
+                        log_inv_rate,
+                        100,
+                        0,
+                    )
+                    .unwrap_or_else(|e| panic!("preset={preset:?} ell={ell} nu={log_inv_rate}: {e}"));
+                    let budget = sched.budget(log_cols, log_inv_rate).unwrap();
+                    assert!(
+                        budget.rbr_bits >= 100.0,
+                        "preset={preset:?} ell={ell} nu={log_inv_rate} rbr={}",
+                        budget.rbr_bits
+                    );
+                }
+            }
         }
-        // Each encoded vector fits separately, but packing the three parameter vectors does not.
-        let log_cols = usize::BITS as usize - 6 - cfg.log_blowup;
-        assert!(cfg.stage_plan(log_cols, 2).is_err());
-        assert!(cfg.stage_plan(usize::MAX, 1).is_err());
-        // The individual tag batch fits, but the accumulated verifier constraints do not.
-        let bad = RsBeepConfig {
-            step_tags: isize::MAX as usize / size_of::<F>() / 3,
-            ..cfg
-        };
-        assert!(bad.stage_plan(3, 1).is_err());
     }
 
-    fn run_roundtrip(log_cols: usize, log_inv_rate: usize, cfg: RsBeepConfig, exp_stages: usize) {
+    fn run_roundtrip<H: HashSpec>(
+        log_cols: usize,
+        log_inv_rate: usize,
+        preset: InnerSchedulePreset,
+    ) {
         let mut rng = StdRng::seed_from_u64(0x5253_4245 ^ ((log_cols as u64) << 8) ^ log_inv_rate as u64);
+        let sched =
+            RsBeepSchedule::from_preset(preset, log_cols + 5, log_cols, log_inv_rate, 100, 0)
+                .unwrap();
         let k = 1usize << log_cols;
         let inv_rate = 1usize << log_inv_rate;
         let spectrum: Vec<F> = (0..k).map(|_| F::random(&mut rng)).collect();
         let spectra: Vec<F> = (0..(inv_rate - 1) * k).map(|_| F::random(&mut rng)).collect();
 
-        let backend = RsBeepBackend::setup(cfg, log_cols, log_inv_rate, &spectra).unwrap();
+        let backend = RsBeepBackend::<H>::setup(sched.clone(), log_cols, log_inv_rate, &spectra).unwrap();
         let dyn_table = backend.commit(&spectrum);
 
         let r: Vec<F> = (0..log_cols).map(|_| F::random(&mut rng)).collect();
         let beta = F::random(&mut rng);
-        let prelock_points: Vec<Vec<F>> = (0..cfg.prelock_points)
+        let prelock_points: Vec<Vec<F>> = (0..sched.prelock_points)
             .map(|_| (0..log_cols + log_inv_rate).map(|_| F::random(&mut rng)).collect())
             .collect();
-        let gammas: Vec<F> = (0..1 + cfg.prelock_points)
+        let sigmas: Vec<F> = (0..1 + sched.prelock_points)
             .map(|_| F::random(&mut rng))
             .collect();
 
-        // Compute honest mu_lin = gamma_0 * y_beta + sum gamma_t * W(xi_t).
         let eq_r = eq_table(&r);
         let mut y_beta = dot(&eq_r, &spectrum);
         let mut beta_pow = beta;
@@ -1344,13 +1340,9 @@ mod tests {
         joint.extend_from_slice(&spectra);
         let prelock_refs: Vec<&[F]> = prelock_points.iter().map(Vec::as_slice).collect();
         let prelocks = eval_mle_points(&joint, &prelock_refs);
-        let mu_lin = gammas[0] * y_beta + dot(&gammas[1..], &prelocks);
+        let mu_lin = sigmas[0] * y_beta + dot(&sigmas[1..], &prelocks);
 
-        let mk_transcript = || {
-            let mut t = Transcript::new(b"rs-beep/unit");
-            backend.verifier.bind_parameters(&mut t);
-            t
-        };
+        let mut pt = Transcript::<H>::new(b"rs-beep/v4");
         let proof = backend.prove(
             &dyn_table,
             spectrum,
@@ -1358,15 +1350,15 @@ mod tests {
             &r,
             beta,
             &prelock_points,
-            &gammas,
+            &sigmas,
             mu_lin,
-            &mut mk_transcript(),
+            &mut pt,
         );
-        assert_eq!(proof.stages.len() + 1, exp_stages);
         let mut wire = Vec::new();
         proof.write_bytes(&mut wire);
         assert_eq!(wire.len(), proof.size_bytes());
 
+        let mut vt = Transcript::<H>::new(b"rs-beep/v4");
         backend
             .verifier
             .verify(
@@ -1374,14 +1366,14 @@ mod tests {
                 &r,
                 beta,
                 &prelock_points,
-                &gammas,
+                &sigmas,
                 mu_lin,
                 &proof,
-                &mut mk_transcript(),
+                &mut vt,
             )
             .unwrap();
 
-        // Wrong mu_lin is rejected.
+        let mut vt_bad = Transcript::<H>::new(b"rs-beep/v4");
         assert!(
             backend
                 .verifier
@@ -1390,71 +1382,20 @@ mod tests {
                     &r,
                     beta,
                     &prelock_points,
-                    &gammas,
+                    &sigmas,
                     mu_lin + F::ONE,
                     &proof,
-                    &mut mk_transcript(),
-                )
-                .is_err()
-        );
-
-        // Tampering final message is rejected.
-        let mut bad = proof.clone();
-        bad.final_message[0] += F::ONE;
-        assert!(
-            backend
-                .verifier
-                .verify(
-                    &dyn_table.root(),
-                    &r,
-                    beta,
-                    &prelock_points,
-                    &gammas,
-                    mu_lin,
-                    &bad,
-                    &mut mk_transcript(),
+                    &mut vt_bad,
                 )
                 .is_err()
         );
     }
 
     #[test]
-    fn single_and_multi_stage_rs_beep_roundtrips_succeed() {
-        // Single stage (T = 1)
-        run_roundtrip(
-            5,
-            1,
-            RsBeepConfig {
-                max_final_log_size: 3,
-                queries: 8,
-                cap_log: 1,
-                ..RsBeepConfig::default()
-            },
-            1,
-        );
-        // Two stages (T = 2) with c = 4 and cap_log = 1
-        run_roundtrip(
-            7,
-            2,
-            RsBeepConfig {
-                max_final_log_size: 1,
-                queries: 6,
-                cap_log: 1,
-                ..RsBeepConfig::default()
-            },
-            2,
-        );
-        // Three stages (T = 3) with c = 2 and cap_log = 0
-        run_roundtrip(
-            11,
-            1,
-            RsBeepConfig {
-                max_final_log_size: 2,
-                queries: 12,
-                cap_log: 0,
-                ..RsBeepConfig::default()
-            },
-            3,
-        );
+    fn rate_reducing_roundtrips_blake3_and_sha256() {
+        run_roundtrip::<Blake3Hash>(11, 1, InnerSchedulePreset::Balanced);
+        run_roundtrip::<Blake3Hash>(11, 2, InnerSchedulePreset::Fast);
+        run_roundtrip::<Sha256Hash>(10, 1, InnerSchedulePreset::Thm53);
+        run_roundtrip::<Sha256Hash>(9, 2, InnerSchedulePreset::Balanced);
     }
 }

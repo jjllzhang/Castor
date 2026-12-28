@@ -1,9 +1,5 @@
-//! Cubic spectral sumcheck with AVX-512 deferred reduction and fused bind+measure rounds.
-//!
-//! Because all quadratic terms (`H_1`, `tau^s * D̃(z_2, ·)`, and all `u` outer BEEP tag terms
-//! `tau^(s+l) * D̃(zeta_l, ·)`) are folded into `selectors[0]` prior to Round 0, every round
-//! measures purely `∑ w(x) * (H_1_eff(x) + ∑_{i=2}^c H_i(x) * a_i(x))` with zero extra cubic
-//! multiplications and zero per-round suffix-tensor overhead.
+//! Cubic spectral sumcheck with AVX-512 deferred reduction and fused bind+measure rounds
+//! over `Poly128`, generic over `HashSpec` (§5.2 Protocol 1 Step 5).
 
 use core::mem::MaybeUninit;
 
@@ -13,9 +9,10 @@ use crate::alloc_util::{
     assume_init_vec, huge_uninit_vec, slice_as_uninit_mut, slice_assume_init_ref,
 };
 use crate::field::BinaryField;
+use crate::hash::HashSpec;
 use crate::{ChallengeField as F, Transcript};
 
-/// Three transmitted evaluations `{g(0), g(ω), g(∞)}`. The running claim determines `g(1)`.
+/// Three transmitted evaluations `{g(0), g(ω), [X^3] g}`. The running claim determines `g(1)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CubicMessage {
     pub at_zero: F,
@@ -63,13 +60,13 @@ fn fold_chunk_uninit(src: &[F], dst: &mut [MaybeUninit<F>], point: F) {
 mod avx512_sc {
     use core::arch::x86_64::*;
 
-    use crate::field::F4Poly128;
-    use crate::field::simd::avx512::{
+    use crate::field::Poly128;
+    use crate::field::poly128::avx512::{
         Acc128x4, load_128x4, mul_128x4_prepped, mul_omega_128x4, store_128x4,
     };
 
     #[inline(always)]
-    pub(crate) unsafe fn load_deinterleave_4pairs(ptr: *const F4Poly128) -> (__m512i, __m512i) {
+    pub(crate) unsafe fn load_deinterleave_4pairs(ptr: *const Poly128) -> (__m512i, __m512i) {
         unsafe {
             let z0 = load_128x4(ptr);
             let z1 = load_128x4(ptr.add(4));
@@ -84,8 +81,8 @@ mod avx512_sc {
 
     #[inline(always)]
     pub(crate) unsafe fn fold16_store_and_deinterleave(
-        src: *const F4Poly128,
-        dst: *mut F4Poly128,
+        src: *const Poly128,
+        dst: *mut Poly128,
         r: __m512i,
         r_sum: __m512i,
     ) -> (__m512i, __m512i) {
@@ -162,7 +159,7 @@ fn measure_round0(witness: &[F], selectors: &[Vec<F>], spectra: &[&[F]]) -> Cubi
             target_feature = "vpclmulqdq"
         ))]
         {
-            use crate::field::simd::avx512::{Acc128x4, mul_omega_128x4};
+            use crate::field::poly128::avx512::{Acc128x4, mul_omega_128x4};
             use avx512_sc::{accum_4pairs, load_deinterleave_4pairs};
 
             let mut tile_s0 = unsafe { Acc128x4::zero() };
@@ -284,7 +281,6 @@ fn fused_bind_and_measure(
         for (s, d) in src_spec.iter().zip(dst_spec.iter_mut()) {
             fold_chunk_uninit(s, d, r_prev);
         }
-        // SAFETY: Every element of `dst_w`, `dst_sel`, and `dst_spec` was just initialized above.
         let w_ref = unsafe { slice_assume_init_ref(dst_w) };
         let sel_refs: Vec<&[F]> = dst_sel
             .iter()
@@ -321,8 +317,8 @@ fn fused_bind_and_measure(
             target_feature = "vpclmulqdq"
         ))]
         {
-            use crate::field::F4Poly128;
-            use crate::field::simd::avx512::{
+            use crate::field::Poly128;
+            use crate::field::poly128::avx512::{
                 Acc128x4, broadcast_128x4, mul_omega_128x4, prep_sum_128x4,
             };
             use avx512_sc::{accum_4pairs, fold16_store_and_deinterleave};
@@ -334,7 +330,7 @@ fn fused_bind_and_measure(
             let r_vec = unsafe { broadcast_128x4(r_prev) };
             let r_sum = unsafe { prep_sum_128x4(r_vec) };
             let num_spec = src_spec.len();
-            let dw_ptr = dst_w_ptr as *mut F4Poly128;
+            let dw_ptr = dst_w_ptr as *mut Poly128;
 
             let mut offset = 0;
             while offset < tile_out {
@@ -349,7 +345,7 @@ fn fused_bind_and_measure(
                     );
                     let (h0_0, h0_1) = fold16_store_and_deinterleave(
                         src_sel[0].as_ptr().add(i_in),
-                        (dst_sel_ptrs[0] as *mut F4Poly128).add(i_out),
+                        (dst_sel_ptrs[0] as *mut Poly128).add(i_out),
                         r_vec,
                         r_sum,
                     );
@@ -359,13 +355,13 @@ fn fused_bind_and_measure(
                     for k in 0..num_spec {
                         let (hk0, hk1) = fold16_store_and_deinterleave(
                             src_sel[k + 1].as_ptr().add(i_in),
-                            (dst_sel_ptrs[k + 1] as *mut F4Poly128).add(i_out),
+                            (dst_sel_ptrs[k + 1] as *mut Poly128).add(i_out),
                             r_vec,
                             r_sum,
                         );
                         let (ak0, ak1) = fold16_store_and_deinterleave(
                             src_spec[k].as_ptr().add(i_in),
-                            (dst_spec_ptrs[k] as *mut F4Poly128).add(i_out),
+                            (dst_spec_ptrs[k] as *mut Poly128).add(i_out),
                             r_vec,
                             r_sum,
                         );
@@ -511,11 +507,11 @@ pub(crate) struct CubicOpening {
     pub(crate) endpoints: Vec<F>,
 }
 
-pub(crate) fn prove(
+pub(crate) fn prove<H: HashSpec>(
     witness: &[F],
     mut selectors: Vec<Vec<F>>,
     spectra: &[F],
-    transcript: &mut Transcript,
+    transcript: &mut Transcript<H>,
 ) -> CubicOpening {
     let n = witness.len();
     assert!(n.is_power_of_two() && n >= 2);
@@ -573,7 +569,6 @@ pub(crate) fn prove(
         point.push(r_prev);
     }
 
-    // SAFETY: Round 1 initialized all `half` elements of `w_a_uninit`, `sel_b_uninit`, and `spec_a_uninit`.
     let mut w_a = unsafe { assume_init_vec(w_a_uninit) };
     let mut sel_b: Vec<Vec<F>> = sel_b_uninit
         .into_iter()
@@ -616,7 +611,6 @@ pub(crate) fn prove(
             messages.push(msg);
             point.push(r_prev);
         }
-        // SAFETY: Round 2 initialized all `next_len` elements of `w_b_uninit` and `spec_b_uninit`.
         w_b = unsafe { assume_init_vec(w_b_uninit) };
         spec_b = spec_b_uninit
             .into_iter()
@@ -697,10 +691,10 @@ pub(crate) fn prove(
     }
 }
 
-pub(crate) fn reduce(
+pub(crate) fn reduce<H: HashSpec>(
     messages: &[CubicMessage],
     mut claim: F,
-    transcript: &mut Transcript,
+    transcript: &mut Transcript<H>,
 ) -> (F, Vec<F>) {
     let point = messages
         .iter()
@@ -713,7 +707,7 @@ pub(crate) fn reduce(
     (claim, point)
 }
 
-fn challenge(message: CubicMessage, transcript: &mut Transcript) -> F {
+fn challenge<H: HashSpec>(message: CubicMessage, transcript: &mut Transcript<H>) -> F {
     transcript.absorb_fields(b"cubic-message", &message.fields());
     transcript.field(b"cubic-challenge")
 }
@@ -721,9 +715,10 @@ fn challenge(message: CubicMessage, transcript: &mut Transcript) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::{Blake3Hash, Sha256Hash};
     use rand::{SeedableRng, rngs::StdRng};
 
-    fn verify_cubic_proof(bits: usize, num_spec: usize) {
+    fn verify_cubic_proof<H: HashSpec>(bits: usize, num_spec: usize) {
         let mut rng = StdRng::seed_from_u64(0x55AA ^ ((bits as u64) << 8) ^ num_spec as u64);
         let n = 1usize << bits;
         let witness: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
@@ -741,10 +736,10 @@ mod tests {
             initial_sum += witness[i] * weight;
         }
 
-        let mut pt = Transcript::new(b"cubic-test");
+        let mut pt = Transcript::<H>::new(b"cubic-test");
         let opening = prove(&witness, selectors.clone(), &spectra, &mut pt);
 
-        let mut vt = Transcript::new(b"cubic-test");
+        let mut vt = Transcript::<H>::new(b"cubic-test");
         let (final_sum, r) = reduce(&opening.messages, initial_sum, &mut vt);
         assert_eq!(r, opening.point);
 
@@ -767,8 +762,8 @@ mod tests {
     #[test]
     fn cubic_sumcheck_matches_direct_across_sizes() {
         for bits in [1, 2, 3, 5, 8, 12] {
-            verify_cubic_proof(bits, 1);
-            verify_cubic_proof(bits, 3);
+            verify_cubic_proof::<Blake3Hash>(bits, 1);
+            verify_cubic_proof::<Sha256Hash>(bits, 3);
         }
     }
 }

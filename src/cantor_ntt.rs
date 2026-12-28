@@ -1,4 +1,5 @@
-//! Native Additive LCH (Cantor-basis) NTT and its exact transpose for `F4Poly*`.
+//! Native Additive LCH (Cantor-basis) NTT and its exact transpose for `Poly128` (AVX-512
+//! accelerated).
 //!
 //! Uses the Boolean-Lagrange novel polynomial basis `L_i^(k)(X)` defined recursively by:
 //!   `L_0^(0)(X) = 1`
@@ -29,7 +30,7 @@ use crate::field::BinaryField;
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
-use crate::field::{F4Poly64, F4Poly128};
+use crate::field::Poly128;
 
 /// Precompute odometer XOR steps for advancing `domain_point(index << shift)` when `index`
 /// increments by `1`: if `tz = index.trailing_ones()`, XOR by `steps[tz]`.
@@ -46,7 +47,7 @@ fn odometer_steps<T: BinaryField>(shift: usize, max_bits: usize) -> Vec<T> {
 
 /// Evaluate a novel-basis table `coeffs` (length `2^k`) on the additive RS domain of size
 /// `2^(k + log_blowup)` directly in `T` with zero basis conversions.
-pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> {
+pub fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> {
     let k_len = coeffs.len();
     assert!(k_len.is_power_of_two());
     let log_k = k_len.ilog2() as usize;
@@ -78,7 +79,7 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
         return out;
     }
 
-    const TILE_LOG: usize = 13; // 8192 elems = 128 KiB (`F4Poly128`)
+    const TILE_LOG: usize = 13; // 8192 elems = 128 KiB (`Poly128`)
     let split = log_k.min(TILE_LOG);
     let steps = odometer_steps::<T>(1, total_log.saturating_sub(1));
 
@@ -131,9 +132,6 @@ pub(crate) fn encode<T: BinaryField>(coeffs: &[T], log_blowup: usize) -> Vec<T> 
 
 /// Multilinear evaluation point `p(j) = (domain_point(j), domain_point(j >> 1), ..., domain_point(j >> (log_k - 1)))`
 /// such that `encode(m, log_blowup)[j] == <m, eq(p(j), ·)>` for every `m` of length `1 << log_k`.
-///
-/// Uses the Cantor subspace map `s_1(x) = x^2 + x` (`domain_point(j >> (l + 1)) = s_1(domain_point(j >> l))`),
-/// computing all `log_k` coordinates in `O(log_k)` field operations.
 pub(crate) fn eval_point_for_index(index: usize, log_k: usize) -> Vec<F> {
     if log_k == 0 {
         return Vec::new();
@@ -146,6 +144,20 @@ pub(crate) fn eval_point_for_index(index: usize, log_k: usize) -> Vec<F> {
         out.push(cur);
     }
     out
+}
+
+/// Evaluate `encode(coeffs, _)[index]` directly in `O(coeffs.len())` time without allocating
+/// the full codeword (used by the terminal stage verifier of Protocol 2).
+pub(crate) fn eval_at_index(coeffs: &[F], index: usize) -> F {
+    let k = coeffs.len();
+    debug_assert!(k.is_power_of_two());
+    let log_k = k.ilog2() as usize;
+    if log_k == 0 {
+        return coeffs[0];
+    }
+    let pt = eval_point_for_index(index, log_k);
+    let eq = crate::poly::eq_table(&pt);
+    crate::poly::dot(&eq, coeffs)
 }
 
 /// Transpose of `encode`: given sparse codeword evaluations `(j_r, w_r)` over domain size
@@ -173,6 +185,23 @@ pub(crate) fn transpose_encode_sparse_add_into(
     let log_k = k_len.ilog2() as usize;
     let total_log = log_k + log_blowup;
     let n = 1usize << total_log;
+
+    // When `n` is much larger than `k_len * entries.len()`, evaluating `eq(p(idx))` directly
+    // avoids allocating an `O(n)` buffer (crucial when late stages have high blowup `r_i`).
+    if entries.len() * 4 < (1usize << log_blowup) && log_k <= 16 {
+        let mut pts = Vec::with_capacity(entries.len());
+        let mut weights = Vec::with_capacity(entries.len());
+        for &(idx, w) in entries {
+            if w != F::ZERO {
+                pts.push(eval_point_for_index(idx, log_k));
+                weights.push(w);
+            }
+        }
+        let refs: Vec<&[F]> = pts.iter().map(Vec::as_slice).collect();
+        crate::poly::scale_and_add_eq_tables(dst, F::ONE, &refs, &weights);
+        return;
+    }
+
     let mut buf = if n >= 131072 {
         let mut buf_uninit = huge_uninit_vec::<F>(n);
         buf_uninit.par_chunks_mut(16384).for_each(|chunk| {
@@ -310,14 +339,15 @@ fn ntt_tile_inplace<T: BinaryField>(tile: &mut [T], stages: usize, tile_id: usiz
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
-    if TypeId::of::<T>() == TypeId::of::<F4Poly128>() && stages >= 3 {
+    if stages >= 3 && TypeId::of::<T>() == TypeId::of::<Poly128>() {
         let slice = unsafe {
-            core::slice::from_raw_parts_mut(tile.as_mut_ptr().cast::<F4Poly128>(), tile.len())
+            core::slice::from_raw_parts_mut(tile.as_mut_ptr().cast::<Poly128>(), tile.len())
         };
-        let steps128 =
-            unsafe { core::slice::from_raw_parts(steps.as_ptr().cast::<F4Poly128>(), steps.len()) };
+        let steps128 = unsafe {
+            core::slice::from_raw_parts(steps.as_ptr().cast::<Poly128>(), steps.len())
+        };
         unsafe {
-            avx512_ntt::ntt_tile_128(slice, stages, tile_id, steps128);
+            avx512_ntt::ntt_tile_poly128(slice, stages, tile_id, steps128);
         }
         return;
     }
@@ -353,29 +383,14 @@ fn ntt_butterfly_slice<T: BinaryField>(lo: &mut [T], hi: &mut [T], tw: T) {
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
-    {
-        if TypeId::of::<T>() == TypeId::of::<F4Poly128>() && lo.len() >= 4 {
-            unsafe {
-                let l =
-                    core::slice::from_raw_parts_mut(lo.as_mut_ptr().cast::<F4Poly128>(), lo.len());
-                let h =
-                    core::slice::from_raw_parts_mut(hi.as_mut_ptr().cast::<F4Poly128>(), hi.len());
-                let tw128 = *(&tw as *const T).cast::<F4Poly128>();
-                avx512_ntt::butterfly_slice_128(l, h, tw128);
-            }
-            return;
+    if lo.len() >= 4 && TypeId::of::<T>() == TypeId::of::<Poly128>() {
+        unsafe {
+            let l = core::slice::from_raw_parts_mut(lo.as_mut_ptr().cast::<Poly128>(), lo.len());
+            let h = core::slice::from_raw_parts_mut(hi.as_mut_ptr().cast::<Poly128>(), hi.len());
+            let tw128 = *(&tw as *const T).cast::<Poly128>();
+            avx512_ntt::butterfly_slice_poly128(l, h, tw128);
         }
-        if TypeId::of::<T>() == TypeId::of::<F4Poly64>() && lo.len() >= 4 {
-            unsafe {
-                let l =
-                    core::slice::from_raw_parts_mut(lo.as_mut_ptr().cast::<F4Poly64>(), lo.len());
-                let h =
-                    core::slice::from_raw_parts_mut(hi.as_mut_ptr().cast::<F4Poly64>(), hi.len());
-                let tw64 = *(&tw as *const T).cast::<F4Poly64>();
-                avx512_ntt::butterfly_slice_64(l, h, tw64);
-            }
-            return;
-        }
+        return;
     }
 
     for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
@@ -394,31 +409,28 @@ fn ntt_butterfly_slice<T: BinaryField>(lo: &mut [T], hi: &mut [T], tw: T) {
 mod avx512_ntt {
     use core::arch::x86_64::*;
 
-    use crate::field::simd::avx512::{
-        broadcast_64x4_expanded, broadcast_128x4, expand_64x4, load_128x4, mul_64x4_prepped,
-        mul_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
-    };
-    use crate::field::{BinaryField, F4Poly64, F4Poly128};
+    use crate::field::poly128::avx512 as p128;
+    use crate::field::{BinaryField, Poly128};
 
     #[inline(always)]
-    pub(crate) unsafe fn butterfly_slice_128(
-        lo: &mut [F4Poly128],
-        hi: &mut [F4Poly128],
-        tw: F4Poly128,
+    pub(crate) unsafe fn butterfly_slice_poly128(
+        lo: &mut [Poly128],
+        hi: &mut [Poly128],
+        tw: Poly128,
     ) {
         let (lc, lt) = lo.as_chunks_mut::<4>();
         let (hc, ht) = hi.as_chunks_mut::<4>();
         unsafe {
-            let right = broadcast_128x4(tw);
-            let right_sum = prep_sum_128x4(right);
+            let right = p128::broadcast_128x4(tw);
+            let right_sum = p128::prep_sum_128x4(right);
             for (l, h) in lc.iter_mut().zip(hc) {
-                let a = load_128x4(l.as_ptr());
-                let b = load_128x4(h.as_ptr());
+                let a = p128::load_128x4(l.as_ptr());
+                let b = p128::load_128x4(h.as_ptr());
                 let diff = _mm512_xor_si512(a, b);
-                let new_a = _mm512_xor_si512(a, mul_128x4_prepped(diff, right, right_sum));
+                let new_a = _mm512_xor_si512(a, p128::mul_128x4_prepped(diff, right, right_sum));
                 let new_b = _mm512_xor_si512(new_a, diff);
-                store_128x4(l.as_mut_ptr(), new_a);
-                store_128x4(h.as_mut_ptr(), new_b);
+                p128::store_128x4(l.as_mut_ptr(), new_a);
+                p128::store_128x4(h.as_mut_ptr(), new_b);
             }
         }
         for (a, b) in lt.iter_mut().zip(ht) {
@@ -429,42 +441,11 @@ mod avx512_ntt {
         }
     }
 
-    #[inline(always)]
-    pub(crate) unsafe fn butterfly_slice_64(
-        lo: &mut [F4Poly64],
-        hi: &mut [F4Poly64],
-        tw: F4Poly64,
-    ) {
-        let (lc, lt) = lo.as_chunks_mut::<4>();
-        let (hc, ht) = hi.as_chunks_mut::<4>();
-        unsafe {
-            let (right, right_sum) = broadcast_64x4_expanded(tw);
-            for (l, h) in lc.iter_mut().zip(hc) {
-                let a = _mm256_loadu_si256(l.as_ptr().cast());
-                let b = _mm256_loadu_si256(h.as_ptr().cast());
-                let diff = _mm256_xor_si256(a, b);
-                let prod = mul_64x4_prepped(expand_64x4(diff), right, right_sum);
-                let new_a = _mm256_xor_si256(a, prod);
-                let new_b = _mm256_xor_si256(new_a, diff);
-                _mm256_storeu_si256(l.as_mut_ptr().cast(), new_a);
-                _mm256_storeu_si256(h.as_mut_ptr().cast(), new_b);
-            }
-        }
-        for (a, b) in lt.iter_mut().zip(ht) {
-            let diff = *a + *b;
-            let new_a = *a + tw * diff;
-            *a = new_a;
-            *b = new_a + diff;
-        }
-    }
-
-    /// L2/L1-resident `F4Poly128` NTT tile (`stages >= 3`, all stages vectorized 4-wide including
-    /// `s = 1` and `s = 0`!).
-    pub(crate) unsafe fn ntt_tile_128(
-        tile: &mut [F4Poly128],
+    pub(crate) unsafe fn ntt_tile_poly128(
+        tile: &mut [Poly128],
         stages: usize,
         tile_id: usize,
-        steps: &[F4Poly128],
+        steps: &[Poly128],
     ) {
         let len = tile.len();
         for s in (2..stages).rev() {
@@ -472,12 +453,12 @@ mod avx512_ntt {
             let step = half << 1;
             let num_blocks = len >> (s + 1);
             let q_base = tile_id << (stages - 1 - s);
-            let mut tw = F4Poly128::domain_point(q_base << 1);
+            let mut tw = Poly128::domain_point(q_base << 1);
             for local_q in 0..num_blocks {
-                if tw != F4Poly128::ZERO {
+                if tw != Poly128::ZERO {
                     let blk = local_q * step;
                     let (lo, hi) = tile[blk..blk + step].split_at_mut(half);
-                    unsafe { butterfly_slice_128(lo, hi, tw) };
+                    unsafe { butterfly_slice_poly128(lo, hi, tw) };
                 }
                 let q = q_base + local_q;
                 let tz = q.trailing_ones() as usize;
@@ -488,25 +469,26 @@ mod avx512_ntt {
         }
 
         unsafe {
-            let v1 = F4Poly128::cantor_basis(1);
-            let v2 = F4Poly128::cantor_basis(2);
-            let tw_delta_s1 = load_128x4([F4Poly128::ZERO, F4Poly128::ZERO, v1, v1].as_ptr());
+            let v1 = Poly128::cantor_basis(1);
+            let v2 = Poly128::cantor_basis(2);
+            let tw_delta_s1 =
+                p128::load_128x4([Poly128::ZERO, Poly128::ZERO, v1, v1].as_ptr());
             let q_base_1 = tile_id << (stages - 2);
-            let mut g_tw = F4Poly128::domain_point(q_base_1 << 1);
+            let mut g_tw = Poly128::domain_point(q_base_1 << 1);
             let ptr = tile.as_mut_ptr();
             let num_pairs = len / 8;
             for g in 0..num_pairs {
                 let p = ptr.add(g * 8);
-                let z0 = load_128x4(p);
-                let z1 = load_128x4(p.add(4));
+                let z0 = p128::load_128x4(p);
+                let z1 = p128::load_128x4(p.add(4));
                 let u = _mm512_shuffle_i64x2::<0x44>(z0, z1);
                 let v = _mm512_shuffle_i64x2::<0xee>(z0, z1);
-                let tw4 = _mm512_xor_si512(broadcast_128x4(g_tw), tw_delta_s1);
+                let tw4 = _mm512_xor_si512(p128::broadcast_128x4(g_tw), tw_delta_s1);
                 let diff = _mm512_xor_si512(u, v);
-                let new_u = _mm512_xor_si512(u, mul_128x4(diff, tw4));
+                let new_u = _mm512_xor_si512(u, p128::mul_128x4(diff, tw4));
                 let new_v = _mm512_xor_si512(new_u, diff);
-                store_128x4(p, _mm512_shuffle_i64x2::<0x44>(new_u, new_v));
-                store_128x4(p.add(4), _mm512_shuffle_i64x2::<0xee>(new_u, new_v));
+                p128::store_128x4(p, _mm512_shuffle_i64x2::<0x44>(new_u, new_v));
+                p128::store_128x4(p.add(4), _mm512_shuffle_i64x2::<0xee>(new_u, new_v));
                 let qg = (q_base_1 >> 1) + g;
                 let tz = qg.trailing_ones() as usize;
                 if tz + 1 < steps.len() {
@@ -514,26 +496,26 @@ mod avx512_ntt {
                 }
             }
 
-            let tw_delta_s0 = load_128x4([F4Poly128::ZERO, v1, v2, v1 + v2].as_ptr());
+            let tw_delta_s0 = p128::load_128x4([Poly128::ZERO, v1, v2, v1 + v2].as_ptr());
             let idx_even = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
             let idx_odd = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
             let idx_inter0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
             let idx_inter1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
             let q_base_0 = tile_id << (stages - 1);
-            let mut g_tw0 = F4Poly128::domain_point(q_base_0 << 1);
+            let mut g_tw0 = Poly128::domain_point(q_base_0 << 1);
             let v12 = v1 + v2;
             for g in 0..num_pairs {
                 let p = ptr.add(g * 8);
-                let z0 = load_128x4(p);
-                let z1 = load_128x4(p.add(4));
+                let z0 = p128::load_128x4(p);
+                let z1 = p128::load_128x4(p.add(4));
                 let u = _mm512_permutex2var_epi64(z0, idx_even, z1);
                 let v = _mm512_permutex2var_epi64(z0, idx_odd, z1);
-                let tw4 = _mm512_xor_si512(broadcast_128x4(g_tw0), tw_delta_s0);
+                let tw4 = _mm512_xor_si512(p128::broadcast_128x4(g_tw0), tw_delta_s0);
                 let diff = _mm512_xor_si512(u, v);
-                let new_u = _mm512_xor_si512(u, mul_128x4(diff, tw4));
+                let new_u = _mm512_xor_si512(u, p128::mul_128x4(diff, tw4));
                 let new_v = _mm512_xor_si512(new_u, diff);
-                store_128x4(p, _mm512_permutex2var_epi64(new_u, idx_inter0, new_v));
-                store_128x4(
+                p128::store_128x4(p, _mm512_permutex2var_epi64(new_u, idx_inter0, new_v));
+                p128::store_128x4(
                     p.add(4),
                     _mm512_permutex2var_epi64(new_u, idx_inter1, new_v),
                 );
@@ -550,28 +532,12 @@ mod avx512_ntt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{EmbedInto, F4Poly64};
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
-    fn subfield_encoding_commutes_with_embedding() {
-        let mut rng = StdRng::seed_from_u64(1357);
-        let narrow: Vec<F4Poly64> = (0..1 << 11).map(|_| F4Poly64::random(&mut rng)).collect();
-        let wide_in: Vec<F> = narrow.iter().copied().map(EmbedInto::embed).collect();
-        for blowup in 1..=3 {
-            let wide_enc = encode(&wide_in, blowup);
-            let lifted_enc: Vec<F> = encode(&narrow, blowup)
-                .into_iter()
-                .map(EmbedInto::embed)
-                .collect();
-            assert_eq!(wide_enc, lifted_enc);
-        }
-    }
-
-    #[test]
-    fn transpose_encode_matches_eq_eval_points_and_adjoint() {
+    fn transpose_encode_and_eval_at_index_match_eq_eval_points() {
         let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
-        for &(log_k, log_blowup) in &[(0usize, 3), (5, 3), (10, 3), (14, 3)] {
+        for &(log_k, log_blowup) in &[(0usize, 3), (4, 8), (5, 3), (10, 3), (14, 3)] {
             let k = 1usize << log_k;
             let n = k << log_blowup;
             let msg: Vec<F> = (0..k).map(|_| F::random(&mut rng)).collect();
@@ -579,6 +545,10 @@ mod tests {
             let entries: Vec<(usize, F)> = (0..13)
                 .map(|i| ((i * 7919 + 17) % n, F::random(&mut rng)))
                 .collect();
+
+            for &(idx, _) in &entries {
+                assert_eq!(eval_at_index(&msg, idx), cw[idx], "eval_at_index log_k={log_k}");
+            }
 
             let gt_y = transpose_encode_sparse(&entries, log_k, log_blowup);
             assert_eq!(gt_y.len(), k);

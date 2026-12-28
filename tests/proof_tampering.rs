@@ -1,11 +1,10 @@
 use castor::{
-    BeepFoldStep, BinaryField, CastorCommitment, CastorError, CastorPcs, CastorProof,
-    ChallengeField as F, F4Poly16, MainOpening, MultiOpening, PcsParams, RsBeepConfig, Transcript,
-    VerifyTimings,
+    BeepFoldStep, BinaryField, Blake3Hash, CastorCommitment, CastorError, CastorPcs, CastorProof,
+    ChallengeField as F, HashSpec, MainOpening, MultiOpening, PcsParams, RsBeepSchedule,
+    RsBeepStageConfig, Sha256Hash, Transcript, VerifyTimings,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
-// Walk typed commitments / proofs in wire order and flip one byte in the containing field or digest.
 struct ByteFlip(Option<usize>);
 
 impl ByteFlip {
@@ -25,9 +24,8 @@ impl ByteFlip {
         self.bytes(T::as_bytes_mut(fields));
     }
 
-    fn main_opening<W: BinaryField>(&mut self, opening: &mut MainOpening<W, F>) {
-        self.fields(&mut opening.systematic);
-        self.fields(&mut opening.parity);
+    fn main_opening(&mut self, opening: &mut MainOpening<F>) {
+        self.fields(&mut opening.values);
         self.bytes(opening.siblings.as_flattened_mut());
         self.bytes(opening.cap.as_flattened_mut());
     }
@@ -68,9 +66,9 @@ fn assert_rejects_each_serialized_byte<T: Clone>(
     }
 }
 
-fn fixture_inputs(params: PcsParams) -> (Vec<F4Poly16>, Vec<F>) {
-    let witness = (0..params.num_values())
-        .map(|i| F4Poly16::from_repr((131u16).wrapping_mul(i as u16).wrapping_add(7)))
+fn fixture_inputs(params: PcsParams) -> (Vec<F>, Vec<F>) {
+    let witness = (0..params.num_values() as u128)
+        .map(|i| F::from_repr((131u128).wrapping_mul(i).wrapping_add(7) ^ (i << 64)))
         .collect();
     let point = (0..params.ell() as u128)
         .map(|i| F::from_repr(((89 * i + 45).wrapping_pow(3) << 57) | (i + 2)))
@@ -83,30 +81,39 @@ fn assert_siblings_and_cap<T>(opening: &MultiOpening<T>) {
     assert!(!opening.cap.is_empty());
 }
 
-#[test]
-fn castor_rejects_a_flip_at_every_serialized_commitment_and_proof_byte() {
-    let params = PcsParams::new(8, 2, 2, 8, 3, 1).unwrap();
-    // 2-stage RS-BEEP schedule (log_cols = 6 -> 4 -> 2) with siblings and cap at every stage.
-    let inner = RsBeepConfig {
-        log_blowup: 2,
-        log_interleave: 2,
-        max_final_log_size: 2,
+fn run_tampering_suite<H: HashSpec>() {
+    let params = PcsParams::new(8, 2, 2, 8, 2, 4, 1).unwrap();
+    // 2-stage rate-reducing schedule (log_cols = 6 -> 4 -> 2, blowup 2 -> 3) with siblings and cap.
+    let inner = RsBeepSchedule {
+        stages: vec![
+            RsBeepStageConfig {
+                log_interleave: 2,
+                log_blowup: 2,
+                queries: 3,
+                radius: None,
+            },
+            RsBeepStageConfig {
+                log_interleave: 2,
+                log_blowup: 3,
+                queries: 3,
+                radius: None,
+            },
+        ],
         prelock_points: 2,
-        step_tags: 2,
-        queries: 2,
+        fold_tags: 4,
         cap_log: 1,
     };
-    let pcs = CastorPcs::setup(params, inner, &mut StdRng::seed_from_u64(39)).unwrap();
+    let pcs = CastorPcs::<H>::setup(params, inner, &mut StdRng::seed_from_u64(39)).unwrap();
     let (witness, point) = fixture_inputs(params);
     let (commitment, data) = pcs.commit(witness).unwrap();
-    let transcript = || Transcript::new(b"castor/byte-tampering");
+    let transcript = || Transcript::<H>::new(b"castor/byte-tampering");
     let (y, proof, _) = pcs.eval(&data, &point, &mut transcript()).unwrap();
     let verifier = pcs.verifier();
 
     assert!(!commitment.row_tags.is_empty());
+    assert!(!proof.outer_folds.is_empty());
     assert!(!proof.inner_prelocks.is_empty());
-    assert!(!proof.columns.systematic.is_empty());
-    assert!(!proof.columns.parity.is_empty());
+    assert!(!proof.columns.values.is_empty());
     assert!(!proof.columns.siblings.is_empty());
     assert!(!proof.columns.cap.is_empty());
     assert_siblings_and_cap(&proof.inner.stage0_dyn_opening);
@@ -132,7 +139,7 @@ fn castor_rejects_a_flip_at_every_serialized_commitment_and_proof_byte() {
         &proof,
         CastorProof::to_bytes,
         |proof, flip| {
-            flip.fields(&mut proof.row_evaluations);
+            flip.fold_steps(&mut proof.outer_folds);
             flip.bytes(&mut proof.spectrum_root);
             flip.fields(&mut proof.inner_prelocks);
             flip.main_opening(&mut proof.columns);
@@ -168,4 +175,10 @@ fn castor_rejects_a_flip_at_every_serialized_commitment_and_proof_byte() {
         },
         |proof| verifier.verify(&commitment, &point, y, proof, &mut transcript()),
     );
+}
+
+#[test]
+fn castor_rejects_every_byte_flip_for_blake3_and_sha256() {
+    run_tampering_suite::<Blake3Hash>();
+    run_tampering_suite::<Sha256Hash>();
 }

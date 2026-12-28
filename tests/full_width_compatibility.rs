@@ -1,57 +1,68 @@
 use castor::{
-    BinaryField, CastorPcs, ChallengeField as F, EmbedInto, F4Poly16, F4Poly32, F4Poly64,
-    PcsParams, RsBeepConfig, Transcript,
+    BinaryField, Blake3Hash, CastorPcs, ChallengeField as F, HashSpec, InnerSchedulePreset,
+    JohnsonRadiusMode, ProximityBudget, RsBeepSchedule, Sha256Hash, Transcript,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
-fn assert_deterministic_and_consistent<W: EmbedInto<F>>(params: PcsParams, inner: RsBeepConfig) {
+fn assert_deterministic_and_multi_opening<H: HashSpec>(preset: InnerSchedulePreset) {
     let mut rng = StdRng::seed_from_u64(203);
-    let witness: Vec<W> = (0..params.num_values())
-        .map(|_| W::random(&mut rng))
+    let ell = 11;
+    let log_rows = 3;
+    let log_cols = ell - log_rows;
+    let inv_rate = 4;
+    let outer = ProximityBudget::derive(
+        log_rows,
+        log_cols,
+        inv_rate,
+        JohnsonRadiusMode::Endpoint,
+        100,
+        None,
+    )
+    .unwrap();
+    let params = outer.to_pcs_params(1).unwrap();
+    let inner = RsBeepSchedule::from_preset(preset, ell, log_cols, 2, 100, 1).unwrap();
+
+    let witness: Vec<F> = (0..params.num_values())
+        .map(|_| F::random(&mut rng))
         .collect();
     let point1: Vec<F> = (0..params.ell()).map(|_| F::random(&mut rng)).collect();
     let point2: Vec<F> = (0..params.ell()).map(|_| F::random(&mut rng)).collect();
-    let transcript = |tag: &[u8]| Transcript::new(tag);
+    let transcript = |tag: &[u8]| Transcript::<H>::new(tag);
 
-    let pcs = CastorPcs::setup(params, inner, &mut StdRng::seed_from_u64(203 ^ 1)).unwrap();
+    let pcs = CastorPcs::<H>::setup(params, inner, &mut StdRng::seed_from_u64(203 ^ 1)).unwrap();
 
     let (commitment, data) = pcs.commit(witness.clone()).unwrap();
     assert_eq!(commitment.to_bytes().len(), commitment.size_bytes());
 
     let (y1, proof1, _) = pcs
-        .eval(&data, &point1, &mut transcript(b"castor/v3-p1"))
+        .eval(&data, &point1, &mut transcript(b"castor/v4-p1"))
         .unwrap();
-    pcs.verify(&commitment, &point1, y1, &proof1, &mut transcript(b"castor/v3-p1"))
-        .unwrap();
-
-    // Reuse the same commitment (with its commit-phase B_0 row tags) at a second point.
-    let (y2, proof2, _) = pcs
-        .eval(&data, &point2, &mut transcript(b"castor/v3-p2"))
-        .unwrap();
-    pcs.verify(&commitment, &point2, y2, &proof2, &mut transcript(b"castor/v3-p2"))
-        .unwrap();
-
-    // Promoted full-width witness agrees on evaluation and verifies independently.
-    let (full_commitment, full_data) = pcs
-        .commit_full(witness.iter().copied().map(EmbedInto::embed).collect())
-        .unwrap();
-    let (full_y1, full_proof1, _) = pcs
-        .eval(&full_data, &point1, &mut transcript(b"castor/v3-p1"))
-        .unwrap();
-    assert_eq!(full_y1, y1);
     pcs.verify(
-        &full_commitment,
+        &commitment,
         &point1,
-        full_y1,
-        &full_proof1,
-        &mut transcript(b"castor/v3-p1"),
+        y1,
+        &proof1,
+        &mut transcript(b"castor/v4-p1"),
+    )
+    .unwrap();
+
+    // Reuse the same commitment (`cm = (rt, U)`) at a second evaluation point.
+    let (y2, proof2, _) = pcs
+        .eval(&data, &point2, &mut transcript(b"castor/v4-p2"))
+        .unwrap();
+    pcs.verify(
+        &commitment,
+        &point2,
+        y2,
+        &proof2,
+        &mut transcript(b"castor/v4-p2"),
     )
     .unwrap();
 
     // Repeating commit/eval is bit-for-bit deterministic.
     let (commitment_again, data_again) = pcs.commit(witness).unwrap();
     let (y1_again, proof1_again, _) = pcs
-        .eval(&data_again, &point1, &mut transcript(b"castor/v3-p1"))
+        .eval(&data_again, &point1, &mut transcript(b"castor/v4-p1"))
         .unwrap();
     assert_eq!(commitment_again, commitment);
     assert_eq!(y1_again, y1);
@@ -59,19 +70,8 @@ fn assert_deterministic_and_consistent<W: EmbedInto<F>>(params: PcsParams, inner
 }
 
 #[test]
-fn mixed_and_full_width_witnesses_are_consistent_and_deterministic() {
-    let params = PcsParams::new(9, 2, 2, 20, 4, 1).unwrap();
-    let inner = RsBeepConfig {
-        log_blowup: 2,
-        log_interleave: 2,
-        max_final_log_size: 3,
-        prelock_points: 2,
-        step_tags: 3,
-        queries: 6,
-        cap_log: 1,
-    };
-    assert_deterministic_and_consistent::<F4Poly16>(params, inner);
-    assert_deterministic_and_consistent::<F4Poly32>(params, inner);
-    assert_deterministic_and_consistent::<F4Poly64>(params, inner);
-    assert_deterministic_and_consistent::<F>(params, inner);
+fn deterministic_multi_opening_across_hashes_and_presets() {
+    assert_deterministic_and_multi_opening::<Blake3Hash>(InnerSchedulePreset::Balanced);
+    assert_deterministic_and_multi_opening::<Blake3Hash>(InnerSchedulePreset::Fast);
+    assert_deterministic_and_multi_opening::<Sha256Hash>(InnerSchedulePreset::Thm53);
 }
