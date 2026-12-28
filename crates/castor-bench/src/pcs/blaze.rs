@@ -3,7 +3,7 @@
 //! Full, end-to-end verified implementation of the `[BCF+25]` protocol:
 //! - Outer matrix `h × k` (`h = 32`, `k = N / 32`) encoded via rate-1/4 packed RAA code
 //!   (`Repeat(4x) -> Permute(pi1) -> PrefixXOR -> Permute(pi2) -> PrefixXOR`) and committed via
-//!   domain-separated Merkle tree (`castor::merkle::MerkleTree<H>`, `BLAKE3` / `SHA-256`).
+//!   domain-separated Merkle tree (`castor::protocols::merkle::MerkleTree<H>`, `BLAKE3` / `SHA-256`).
 //! - Short-code RAA distance certification (`[BCF+25, §8]`): requires `k >= 2^20` (`N >= 2^25`);
 //!   smaller scales return `N/A` per manuscript §7.1 (tests can bypass via `new_unchecked_for_test`).
 //! - Online `Eval` & `Verify` (100-bit pure RBR, 0-bit PoW):
@@ -24,20 +24,23 @@
 
 use std::time::Instant;
 
-use castor::field::{BinaryField, Poly128};
-use castor::hash::{Blake3Hash, HashSpec, Sha256Hash, TreeDomain};
-use castor::merkle::{self, Digest, MerkleTree, MultiOpening};
-use castor::Transcript;
+use castor::{
+    Transcript,
+    algebra::fields::{BinaryField, Poly128},
+    hash::{Blake3Hash, HashSpec, Sha256Hash, TreeDomain},
+    protocols::merkle::{self, Digest, MerkleTree, MultiOpening},
+};
 use flock_core::ntt::AdditiveNttF128;
-use rand::seq::SliceRandom;
-use rand::{SeedableRng, rngs::StdRng};
+use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::prelude::*;
 
-use crate::codes::{prefix_xor_columns_inplace, raa_gather_columns};
-use crate::common::{HashChoice, poly128_slice_as_f128_mut};
-use crate::pcs::{
-    CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob, PcsScheme,
-    PcsSecurityAudit, PreparedWitness,
+use crate::{
+    codes::{prefix_xor_columns_inplace, raa_gather_columns},
+    common::{HashChoice, poly128_slice_as_f128_mut},
+    pcs::{
+        CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob,
+        PcsScheme, PcsSecurityAudit, PreparedWitness,
+    },
 };
 
 const BLAZE_LOG_ROWS: usize = 5; // h = 32 rows (matches Table 3 and Castor)
@@ -79,7 +82,8 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
             setup_failure_bits: None,
             commit_ood_bits: None,
             commit_binding_list_size: "N/A".to_string(),
-            soundness_regime: "RAA UDR (delta/2 = 0.095) + binary BaseFold (rate 1/2 UDR)".to_string(),
+            soundness_regime: "RAA UDR (delta/2 = 0.095) + binary BaseFold (rate 1/2 UDR)"
+                .to_string(),
             query_counts: vec![],
             notes: String::new(),
         };
@@ -398,8 +402,14 @@ fn prove_product_gkr<H: HashSpec>(
         lvls
     });
 
-    debug_assert_eq!(trees[0][0][0], trees[1][0][0], "pi1 permutation product mismatch");
-    debug_assert_eq!(trees[2][0][0], trees[3][0][0], "pi2 permutation product mismatch");
+    debug_assert_eq!(
+        trees[0][0][0], trees[1][0][0],
+        "pi1 permutation product mismatch"
+    );
+    debug_assert_eq!(
+        trees[2][0][0], trees[3][0][0],
+        "pi2 permutation product mismatch"
+    );
     let grand_products = [trees[0][0][0], trees[2][0][0]];
     tr.absorb_fields(b"blaze-gkr-roots", &grand_products);
 
@@ -617,11 +627,7 @@ struct BaseFoldOracle<H: HashSpec> {
 }
 
 impl<H: HashSpec> BaseFoldOracle<H> {
-    fn commit(
-        polys: &[&[Poly128]],
-        ntt: &AdditiveNttF128,
-        domain: TreeDomain,
-    ) -> Self {
+    fn commit(polys: &[&[Poly128]], ntt: &AdditiveNttF128, domain: TreeDomain) -> Self {
         let width = polys.len();
         let msg_len = polys[0].len();
         let log_msg_len = msg_len.ilog2() as usize;
@@ -673,7 +679,12 @@ impl<H: HashSpec> BaseFoldOracle<H> {
 /// One additive-RS FRI fold round on codeword `cw` (length `2^{layer+1}`) at challenge `r`,
 /// unfolding layer `layer` of `AdditiveNttF128`:
 ///   `b = y0 + y1`, `a = y0 + t * b`, `y' = a + r * (a + b)`
-fn fri_fold_one_round(cw: &[Poly128], ntt: &AdditiveNttF128, layer: usize, r: Poly128) -> Vec<Poly128> {
+fn fri_fold_one_round(
+    cw: &[Poly128],
+    ntt: &AdditiveNttF128,
+    layer: usize,
+    r: Poly128,
+) -> Vec<Poly128> {
     let half = cw.len() >> 1;
     let mut next = Poly128::zero_vec(half);
     if half >= 1 << 13 {
@@ -806,9 +817,7 @@ fn basefold_prove<H: HashSpec>(
     // Sample batching challenges: `etas[0..7]` for FRI codeword combination, `gammas[0..claims]`
     // for the batched multilinear evaluation sumcheck.
     let etas: [Poly128; 7] = core::array::from_fn(|_| tr.field(b"bf-eta"));
-    let gammas: Vec<Poly128> = (0..claims.len())
-        .map(|_| tr.field(b"bf-gamma"))
-        .collect();
+    let gammas: Vec<Poly128> = (0..claims.len()).map(|_| tr.field(b"bf-gamma")).collect();
 
     // Build per-polynomial weight tables `W_b(x) = sum_{c: poly==b} gamma_c * eq(point_c, x)`.
     let mut weights: Vec<Vec<Poly128>> = (0..7).map(|_| Poly128::zero_vec(msg_len)).collect();
@@ -1018,14 +1027,14 @@ fn basefold_verify<H: HashSpec>(
     if proof.sumcheck_msgs.len() != d || proof.final_poly_evals.len() != 7 {
         return Err("BaseFold proof malformed".to_string());
     }
-    if proof.fri_roots.len() + 1 != arities.len() || proof.fri_layer_opens.len() != proof.fri_roots.len() {
+    if proof.fri_roots.len() + 1 != arities.len()
+        || proof.fri_layer_opens.len() != proof.fri_roots.len()
+    {
         return Err("BaseFold FRI layer count mismatch".to_string());
     }
 
     let etas: [Poly128; 7] = core::array::from_fn(|_| tr.field(b"bf-eta"));
-    let gammas: Vec<Poly128> = (0..claims.len())
-        .map(|_| tr.field(b"bf-gamma"))
-        .collect();
+    let gammas: Vec<Poly128> = (0..claims.len()).map(|_| tr.field(b"bf-gamma")).collect();
     let mut sc_claim = Poly128::ZERO;
     for (c, &g) in claims.iter().zip(gammas.iter()) {
         sc_claim += g * c.value;
@@ -1097,10 +1106,16 @@ fn basefold_verify<H: HashSpec>(
         }
     }
     let term_msg_len = 1usize << term_dim_bits;
-    if term_coeffs[term_msg_len..].iter().any(|&v| v != Poly128::ZERO) {
+    if term_coeffs[term_msg_len..]
+        .iter()
+        .any(|&v| v != Poly128::ZERO)
+    {
         return Err("BaseFold terminal codeword is not low-degree".to_string());
     }
-    let term_eval = eval_mle_par(&term_coeffs[..term_msg_len], &challenges[d - term_dim_bits..]);
+    let term_eval = eval_mle_par(
+        &term_coeffs[..term_msg_len],
+        &challenges[d - term_dim_bits..],
+    );
     let mut expected_comb = Poly128::ZERO;
     for b in 0..7 {
         expected_comb += etas[b] * proof.final_poly_evals[b];
@@ -1180,7 +1195,9 @@ fn basefold_verify<H: HashSpec>(
             0,
             dom,
         ) {
-            return Err(format!("BaseFold FRI stage {stage_idx} Merkle verify failed"));
+            return Err(format!(
+                "BaseFold FRI stage {stage_idx} Merkle verify failed"
+            ));
         }
 
         // Check folded values from previous layer match opened coset entries here.
@@ -1190,7 +1207,9 @@ fn basefold_verify<H: HashSpec>(
             let slot = next_q.binary_search(&parent).unwrap();
             let got = op.values[slot * leaf_w + offset];
             if got != expected {
-                return Err(format!("BaseFold FRI consistency failed at stage {stage_idx}, pos {pos}"));
+                return Err(format!(
+                    "BaseFold FRI consistency failed at stage {stage_idx}, pos {pos}"
+                ));
             }
         }
         // Fold this layer's opened cosets forward.
@@ -1355,7 +1374,11 @@ impl BlazePcs {
 
         let inner_ntt = AdditiveNttF128::standard(log_4k + 1);
         let h = 1usize << log_rows;
-        let coset0 = 1usize << basefold_arity_schedule(log_4k).first().copied().unwrap_or(0);
+        let coset0 = 1usize
+            << basefold_arity_schedule(log_4k)
+                .first()
+                .copied()
+                .unwrap_or(0);
         let outer_domain = TreeDomain::outer_main(Poly128::NUM_BYTES, h);
         let online_domain = TreeDomain::inner_dynamic(0, Poly128::NUM_BYTES, 5 * coset0);
         let offline_domain = TreeDomain::inner_static(Poly128::NUM_BYTES, 2 * coset0);
@@ -1588,19 +1611,71 @@ impl BlazePcs {
 
         // 5. Batched binary BaseFold opening of ALL inner claims simultaneously!
         let claims = vec![
-            BaseFoldClaim { poly_idx: 0, point: pt_u1_eval, value: y_fold },
-            BaseFoldClaim { poly_idx: 0, point: pt_rep_zero, value: u1_rep_val },
-            BaseFoldClaim { poly_idx: 0, point: pt_rep_rand, value: u1_rep_val },
-            BaseFoldClaim { poly_idx: 0, point: r_perm.clone(), value: perm_evals[0] },
-            BaseFoldClaim { poly_idx: 1, point: r2, value: u2_at_r2 },
-            BaseFoldClaim { poly_idx: 1, point: r_perm.clone(), value: perm_evals[1] },
-            BaseFoldClaim { poly_idx: 2, point: z3, value: u3_at_z3 },
-            BaseFoldClaim { poly_idx: 2, point: r_perm.clone(), value: perm_evals[2] },
-            BaseFoldClaim { poly_idx: 3, point: r4, value: u4_at_r4 },
-            BaseFoldClaim { poly_idx: 3, point: r_perm.clone(), value: perm_evals[3] },
-            BaseFoldClaim { poly_idx: 4, point: r5, value: u5_at_r5 },
-            BaseFoldClaim { poly_idx: 5, point: r_perm.clone(), value: perm_evals[4] },
-            BaseFoldClaim { poly_idx: 6, point: r_perm, value: perm_evals[5] },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: pt_u1_eval,
+                value: y_fold,
+            },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: pt_rep_zero,
+                value: u1_rep_val,
+            },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: pt_rep_rand,
+                value: u1_rep_val,
+            },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: r_perm.clone(),
+                value: perm_evals[0],
+            },
+            BaseFoldClaim {
+                poly_idx: 1,
+                point: r2,
+                value: u2_at_r2,
+            },
+            BaseFoldClaim {
+                poly_idx: 1,
+                point: r_perm.clone(),
+                value: perm_evals[1],
+            },
+            BaseFoldClaim {
+                poly_idx: 2,
+                point: z3,
+                value: u3_at_z3,
+            },
+            BaseFoldClaim {
+                poly_idx: 2,
+                point: r_perm.clone(),
+                value: perm_evals[2],
+            },
+            BaseFoldClaim {
+                poly_idx: 3,
+                point: r4,
+                value: u4_at_r4,
+            },
+            BaseFoldClaim {
+                poly_idx: 3,
+                point: r_perm.clone(),
+                value: perm_evals[3],
+            },
+            BaseFoldClaim {
+                poly_idx: 4,
+                point: r5,
+                value: u5_at_r5,
+            },
+            BaseFoldClaim {
+                poly_idx: 5,
+                point: r_perm.clone(),
+                value: perm_evals[4],
+            },
+            BaseFoldClaim {
+                poly_idx: 6,
+                point: r_perm,
+                value: perm_evals[5],
+            },
         ];
         // Note: `u1_rep_val` is absorbed in transcript, include it cleanly via `row_evals` / dedicated field?
         // Store `u1_rep_val` inside `row_evals`? Better: verify reads it directly! Add it to `BlazeProof`?
@@ -1723,8 +1798,12 @@ impl BlazePcs {
         if proof.outer_sc_msgs.len() != log_4k {
             return Err("Blaze outer sumcheck round count mismatch".to_string());
         }
-        let (r5, outer_final) =
-            verify_quad_sumcheck(outer_target, &proof.outer_sc_msgs, &mut tr, b"blaze-outer-sc");
+        let (r5, outer_final) = verify_quad_sumcheck(
+            outer_target,
+            &proof.outer_sc_msgs,
+            &mut tr,
+            b"blaze-outer-sc",
+        );
         // Verifier evaluates sparse selector `S_Q(r5)` in `O(q_outer * log(4k))`.
         let mut sel_r5 = Poly128::ZERO;
         let mut lam_pow = Poly128::ONE;
@@ -1741,8 +1820,12 @@ impl BlazePcs {
         if proof.acc2_sc_msgs.len() != log_4k {
             return Err("Blaze acc2 sumcheck round count mismatch".to_string());
         }
-        let (r4, acc2_final) =
-            verify_quad_sumcheck(proof.u5_at_r5, &proof.acc2_sc_msgs, &mut tr, b"blaze-acc2-sc");
+        let (r4, acc2_final) = verify_quad_sumcheck(
+            proof.u5_at_r5,
+            &proof.acc2_sc_msgs,
+            &mut tr,
+            b"blaze-acc2-sc",
+        );
         if proof.u4_at_r4 * geq_eval_p128(&r5, &r4) != acc2_final {
             return Err("Blaze acc2 sumcheck final mismatch".to_string());
         }
@@ -1754,8 +1837,12 @@ impl BlazePcs {
         if proof.acc1_sc_msgs.len() != log_4k {
             return Err("Blaze acc1 sumcheck round count mismatch".to_string());
         }
-        let (r2, acc1_final) =
-            verify_quad_sumcheck(proof.u3_at_z3, &proof.acc1_sc_msgs, &mut tr, b"blaze-acc1-sc");
+        let (r2, acc1_final) = verify_quad_sumcheck(
+            proof.u3_at_z3,
+            &proof.acc1_sc_msgs,
+            &mut tr,
+            b"blaze-acc1-sc",
+        );
         if proof.u2_at_r2 * geq_eval_p128(&z3, &r2) != acc1_final {
             return Err("Blaze acc1 sumcheck final mismatch".to_string());
         }
@@ -1803,19 +1890,71 @@ impl BlazePcs {
 
         // 5. Verify batched BaseFold opening.
         let claims = vec![
-            BaseFoldClaim { poly_idx: 0, point: pt_u1_eval, value: y_fold },
-            BaseFoldClaim { poly_idx: 0, point: pt_rep_zero, value: u1_rep_val },
-            BaseFoldClaim { poly_idx: 0, point: pt_rep_rand, value: u1_rep_val },
-            BaseFoldClaim { poly_idx: 0, point: r_perm.clone(), value: pe[0] },
-            BaseFoldClaim { poly_idx: 1, point: r2, value: proof.u2_at_r2 },
-            BaseFoldClaim { poly_idx: 1, point: r_perm.clone(), value: pe[1] },
-            BaseFoldClaim { poly_idx: 2, point: z3, value: proof.u3_at_z3 },
-            BaseFoldClaim { poly_idx: 2, point: r_perm.clone(), value: pe[2] },
-            BaseFoldClaim { poly_idx: 3, point: r4, value: proof.u4_at_r4 },
-            BaseFoldClaim { poly_idx: 3, point: r_perm.clone(), value: pe[3] },
-            BaseFoldClaim { poly_idx: 4, point: r5, value: proof.u5_at_r5 },
-            BaseFoldClaim { poly_idx: 5, point: r_perm.clone(), value: pe[4] },
-            BaseFoldClaim { poly_idx: 6, point: r_perm, value: pe[5] },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: pt_u1_eval,
+                value: y_fold,
+            },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: pt_rep_zero,
+                value: u1_rep_val,
+            },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: pt_rep_rand,
+                value: u1_rep_val,
+            },
+            BaseFoldClaim {
+                poly_idx: 0,
+                point: r_perm.clone(),
+                value: pe[0],
+            },
+            BaseFoldClaim {
+                poly_idx: 1,
+                point: r2,
+                value: proof.u2_at_r2,
+            },
+            BaseFoldClaim {
+                poly_idx: 1,
+                point: r_perm.clone(),
+                value: pe[1],
+            },
+            BaseFoldClaim {
+                poly_idx: 2,
+                point: z3,
+                value: proof.u3_at_z3,
+            },
+            BaseFoldClaim {
+                poly_idx: 2,
+                point: r_perm.clone(),
+                value: pe[2],
+            },
+            BaseFoldClaim {
+                poly_idx: 3,
+                point: r4,
+                value: proof.u4_at_r4,
+            },
+            BaseFoldClaim {
+                poly_idx: 3,
+                point: r_perm.clone(),
+                value: pe[3],
+            },
+            BaseFoldClaim {
+                poly_idx: 4,
+                point: r5,
+                value: proof.u5_at_r5,
+            },
+            BaseFoldClaim {
+                poly_idx: 5,
+                point: r_perm.clone(),
+                value: pe[4],
+            },
+            BaseFoldClaim {
+                poly_idx: 6,
+                point: r_perm,
+                value: pe[5],
+            },
         ];
         basefold_verify(
             log_4k,

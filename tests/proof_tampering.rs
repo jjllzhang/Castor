@@ -1,9 +1,11 @@
 use castor::{
     BeepFoldStep, BinaryField, Blake3Hash, CastorCommitment, CastorError, CastorPcs, CastorProof,
-    ChallengeField as F, HashSpec, MainOpening, MultiOpening, PcsParams, RsBeepSchedule,
+    ChallengeField as F, Digest, HashSpec, MainOpening, MultiOpening, PcsParams, RsBeepSchedule,
     RsBeepStageConfig, Sha256Hash, Transcript, VerifyTimings,
 };
 use rand::{SeedableRng, rngs::StdRng};
+
+const EMPTY_DIGESTS: &[Digest] = &[];
 
 struct ByteFlip(Option<usize>);
 
@@ -52,7 +54,7 @@ fn assert_rejects_each_serialized_byte<T: Clone>(
 ) {
     verify(item).unwrap();
     let mut expected = serialize(item);
-    assert!(!expected.is_empty());
+    assert_ne!(expected, []);
     for offset in 0..expected.len() {
         let mut changed = item.clone();
         flip(&mut changed, &mut ByteFlip(Some(offset)));
@@ -77,8 +79,8 @@ fn fixture_inputs(params: PcsParams) -> (Vec<F>, Vec<F>) {
 }
 
 fn assert_siblings_and_cap<T>(opening: &MultiOpening<T>) {
-    assert!(!opening.siblings.is_empty());
-    assert!(!opening.cap.is_empty());
+    assert_ne!(opening.siblings, EMPTY_DIGESTS);
+    assert_ne!(opening.cap, EMPTY_DIGESTS);
 }
 
 fn run_tampering_suite<H: HashSpec>() {
@@ -110,18 +112,18 @@ fn run_tampering_suite<H: HashSpec>() {
     let (y, proof, _) = pcs.eval(&data, &point, &mut transcript()).unwrap();
     let verifier = pcs.verifier();
 
-    assert!(!commitment.row_tags.is_empty());
-    assert!(!proof.outer_folds.is_empty());
-    assert!(!proof.inner_prelocks.is_empty());
-    assert!(!proof.columns.values.is_empty());
-    assert!(!proof.columns.siblings.is_empty());
-    assert!(!proof.columns.cap.is_empty());
+    assert_ne!(commitment.row_tags, []);
+    assert_ne!(proof.outer_folds, []);
+    assert_ne!(proof.inner_prelocks, []);
+    assert_ne!(proof.columns.values, []);
+    assert_ne!(proof.columns.siblings, EMPTY_DIGESTS);
+    assert_ne!(proof.columns.cap, EMPTY_DIGESTS);
     assert_siblings_and_cap(&proof.inner.stage0_dyn_opening);
     assert_siblings_and_cap(&proof.inner.stage0_param_opening);
     assert_eq!(proof.inner.stages.len(), 1);
     for stage in &proof.inner.stages {
-        assert!(!stage.prelocks.is_empty());
-        assert!(!stage.folds.is_empty());
+        assert_ne!(stage.prelocks, []);
+        assert_ne!(stage.folds, []);
         assert_siblings_and_cap(&stage.opening);
     }
 

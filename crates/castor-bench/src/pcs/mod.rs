@@ -17,8 +17,7 @@ pub mod ligerito_adapter;
 
 use std::any::Any;
 
-use castor::field::Poly128;
-use castor::InnerSchedulePreset;
+use castor::{InnerSchedulePreset, algebra::fields::Poly128};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
@@ -233,19 +232,17 @@ pub fn build_pcs(
 ) -> Result<Box<dyn DensePcs>, PcsSecurityAudit> {
     match scheme {
         PcsScheme::Binius => Ok(Box::new(binius_sqrt::BiniusSqrtPcs::new(log_n, cfg))),
-        PcsScheme::Blaze => blaze::BlazePcs::try_new(log_n, cfg).map(|p| Box::new(p) as Box<dyn DensePcs>),
-        PcsScheme::Ligerito => {
-            ligerito_adapter::LigeritoPcs::try_new(log_n, cfg).map(|p| Box::new(p) as Box<dyn DensePcs>)
+        PcsScheme::Blaze => {
+            blaze::BlazePcs::try_new(log_n, cfg).map(|p| Box::new(p) as Box<dyn DensePcs>)
         }
-        PcsScheme::FriBinius => {
-            fri_binius_adapter::FriBiniusPcs::try_new(log_n, cfg).map(|p| Box::new(p) as Box<dyn DensePcs>)
-        }
-        PcsScheme::CastorHalf => {
-            castor_adapter::CastorAdapterPcs::try_new(log_n, 1, cfg).map(|p| Box::new(p) as Box<dyn DensePcs>)
-        }
-        PcsScheme::CastorQuarter => {
-            castor_adapter::CastorAdapterPcs::try_new(log_n, 2, cfg).map(|p| Box::new(p) as Box<dyn DensePcs>)
-        }
+        PcsScheme::Ligerito => ligerito_adapter::LigeritoPcs::try_new(log_n, cfg)
+            .map(|p| Box::new(p) as Box<dyn DensePcs>),
+        PcsScheme::FriBinius => fri_binius_adapter::FriBiniusPcs::try_new(log_n, cfg)
+            .map(|p| Box::new(p) as Box<dyn DensePcs>),
+        PcsScheme::CastorHalf => castor_adapter::CastorAdapterPcs::try_new(log_n, 1, cfg)
+            .map(|p| Box::new(p) as Box<dyn DensePcs>),
+        PcsScheme::CastorQuarter => castor_adapter::CastorAdapterPcs::try_new(log_n, 2, cfg)
+            .map(|p| Box::new(p) as Box<dyn DensePcs>),
     }
 }
 
@@ -305,7 +302,8 @@ mod tests {
                 let name = format!("{:?}/{:?}", pcs.scheme(), hash);
                 let prep = pcs.prepare_witness(&evals);
                 let (cm, _cms, _) = pcs.commit(&evals, &prep).expect(&name);
-                let (val, proof, _ems, _) = pcs.eval(&cm, &evals, &prep, &point, prefix).expect(&name);
+                let (val, proof, _ems, _) =
+                    pcs.eval(&cm, &evals, &prep, &point, prefix).expect(&name);
                 assert_eq!(val, expected_val, "evaluation mismatch for {name}");
                 assert!(proof.pi_bytes > 0, "empty proof for {name}");
 
@@ -315,13 +313,15 @@ mod tests {
 
                 // Wrong evaluation value must reject.
                 assert!(
-                    pcs.verify(&cm, &point, val + Poly128::ONE, &proof, prefix).is_err(),
+                    pcs.verify(&cm, &point, val + Poly128::ONE, &proof, prefix)
+                        .is_err(),
                     "wrong value accepted by {name}"
                 );
 
                 // Wrong prefix transcript must reject.
                 assert!(
-                    pcs.verify(&cm, &point, val, &proof, b"tampered-prefix").is_err(),
+                    pcs.verify(&cm, &point, val, &proof, b"tampered-prefix")
+                        .is_err(),
                     "wrong prefix accepted by {name}"
                 );
             }

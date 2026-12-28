@@ -1,69 +1,189 @@
-# Castor
+<h1 align="center">Castor</h1>
 
-Castor is a research prototype implementing a multilinear polynomial commitment scheme built from systematic quasi-abelian (QA) codes over binary extension fields (`F4Poly16`, `F4Poly32`, `F4Poly64`, `F4Poly128`) and a multi-stage interleaved additive Reed–Solomon inner opening. Commitments use column-interleaved QA encodings with natural-order keyed BLAKE3 Merkle trees and `F4Poly128` (`ChallengeField`) for multipliers and challenges.
+<p align="center">
+    <a href="https://github.com/jjllzhang/Castor/blob/master/LICENSE-APACHE"><img src="https://img.shields.io/badge/license-APACHE-blue.svg" alt="Apache-2.0 License"></a>
+    <a href="https://github.com/jjllzhang/Castor/blob/master/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+</p>
 
-For a Boolean evaluation table of size $N = m \cdot K$ arranged into $m = 2^r = \Theta(\log N)$ rows and $K$ columns, the outer QA commitment performs $\Theta(N \log K)$ field additions and $(c - 1)N$ extension-field multiplications at fixed inverse rate $c \in \{2, 4\}$. Opening folds the $m$ rows into a single length-$K$ spectrum and reduces verification to a rate-$1/8$ interleaved additive RS opening; prover opening work on the full tables is $O(N)$ field operations, and both proof size and verifier work are $O(\log^2 N)$ at fixed rates and soundness targets.
+A Rust implementation of the **Castor** multilinear polynomial commitment scheme, built from systematic binary quasi-abelian (QA) codes over $\mathbb{F}_{2^{128}}$ and a multi-stage rate-reducing interleaved additive Reed–Solomon IOPP.
+
+## Table of Contents
+
+- [Background](#background)
+- [Install](#install)
+- [Usage](#usage)
+  - [Library](#library)
+  - [Command line](#command-line)
+- [Crate layout](#crate-layout)
+- [Benchmarks](#benchmarks)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Background
+
+Castor commits to a Boolean evaluation table of size $N = h \cdot k = 2^m$ over `Poly128` ($\mathbb{F}_2[X] / (X^{128} + X^7 + X^2 + X + 1)$) arranged as an $h \times k$ matrix ($h = 2^r$, little-endian variable indexing where the first $r$ variables index contiguous rows within each column):
+
+- **Outer QA commitment**: encodes columns with Algorithm 1 (pure-XOR inner layers plus one top $\mathbb{F}_4$ layer) at inverse rate $c \in \{2, 4\}$, commits columns in natural order with a domain-separated Merkle tree (`BLAKE3` default, `SHA-256` optional), and attaches commit-phase out-of-domain (OOD) row tags ($t = 2$ by default).
+- **Single and batch opening (Protocols 1 & 3)**: folds rows virtually without materializing an $O(N)$ weight matrix, pre-locks the folded spectrum in a Stage-1 interleaved additive RS table before sampling distinct outer columns without replacement, runs a single cubic spectral sumcheck, and hands off to Protocol 2. Supports both independent commitments (`batch_eval_independent`) and single-tree joint commitments (`commit_joint` / `batch_eval_joint`).
+- **Rate-reducing inner IOPP (Protocol 2)**: recursively folds interleaved Cantor-basis additive RS codewords across configurable rate-reducing schedules (`balanced`, `fast`, `thm53`, `fixed-rate8`) and checks the terminal message directly at the queried points in $O(q_S K_S)$ time.
+- **Ring-Switching**: includes a standalone `protocols::ring_switch` reduction packing narrow $\mathbb{F}_2$ witnesses into `Poly128` (`BatchMajor`, 128 bits per field element) for prefix-weighted evaluation claims.
+- **Soundness**: `CastorConfig::derive` enforces pure round-by-round (RBR) soundness at the strict integer Johnson radius with 0-bit proof of work across setup distance failure, commit OOD uniqueness, code switching, and every inner stage.
+
+The field arithmetic (`Poly128` with scalar CLMUL and AVX-512 `VPCLMULQDQ`), Algorithm 1 QA encoder, Cantor-basis additive NTT, Merkle trees (including 16-way AVX-512 keyed BLAKE3), and chained Fiat–Shamir transcript are self-contained in this crate.
+
+## Install
+
+Add `castor` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+castor = { git = "https://github.com/jjllzhang/Castor" }
+```
+
+Cargo features:
+
+- `parallel` (default): multithreaded prover via Rayon (toggled through `p3-maybe-rayon`). Use `--no-default-features` for serial builds.
+
+Note that [`.cargo/config.toml`](.cargo/config.toml) enables `-C target-cpu=native` by default so local builds activate AVX-512 / `PCLMULQDQ` paths automatically.
+
+Minimum supported Rust version: **1.89**.
 
 ## Usage
 
-The input is a Boolean evaluation table with little-endian (LSB-first) variable indexing: variable $k$ occupies bit $k$ of the index (`0` is the least significant bit), so the first `r` variables occupy the low index bits and the $m = 2^r$ entries in each column are contiguous. Systematic columns hash and serialize in the witness field, while parity columns, outer multipliers, and challenges use `F4Poly128`. For example, a 32-bit witness uses four bytes for each opened systematic entry and sixteen bytes for each parity entry.
+### Library
 
-```bash
-cargo test --locked --release
-cargo run --locked --release --bin bench_pcs -- \
-  --m 24 --r 5 --c 2 --witness-bits 32 --threads 8
-cargo bench --locked --bench pcs_comparison
+Derive a 100-bit RBR configuration, commit to a $2^{16}$-element witness over `Poly128`, prove one multilinear evaluation, and verify it:
+
+```rust
+use castor::{
+    CastorConfig, ChallengeField as F, InnerSchedulePreset, JohnsonRadiusMode, Params,
+    algebra::fields::BinaryField,
+    hash::Blake3Hash,
+    transcript::Transcript,
+};
+use rand::{SeedableRng, rngs::StdRng};
+
+let config = CastorConfig::derive(Params {
+    num_variables: 16,
+    log_rows: 4,
+    inv_rate: 2,
+    security_bits: 100,
+    schedule: InnerSchedulePreset::Balanced,
+    radius_mode: JohnsonRadiusMode::Endpoint,
+    ..Params::default()
+})
+.expect("valid Castor parameters");
+
+let mut rng = StdRng::seed_from_u64(42);
+let pcs = config.setup::<Blake3Hash>(&mut rng).unwrap();
+let verifier = pcs.verifier();
+
+let witness: Vec<F> = (0..1 << 16).map(|_| F::random(&mut rng)).collect();
+let point: Vec<F> = (0..16).map(|_| F::random(&mut rng)).collect();
+
+// Commit (one commitment can be reused across multiple openings)
+let (commitment, data) = pcs.commit(witness).unwrap();
+
+// Prove
+let mut pt = Transcript::<Blake3Hash>::new(b"castor/readme-example");
+let (value, proof, _timings) = pcs.eval(&data, &point, &mut pt).unwrap();
+
+// Verify
+let mut vt = Transcript::<Blake3Hash>::new(b"castor/readme-example");
+verifier
+    .verify(&commitment, &point, value, &proof, &mut vt)
+    .unwrap();
 ```
 
-`--m` sets the total number of variables, `--r` sets the log row count, `--c` is the inverse QA code rate (`2` or `4`), and `--rbr-bits` sets the target round-by-round soundness budget. By default, the planner chooses the largest certified outer code distance meeting `--rbr-bits`; pass `--delta` or `--radius-mode interior` to override the outer distance or Johnson radius. Serial builds use `--no-default-features` and `--threads 1` for the CLI. The repository enables native CPU features by default. The binary fields (`F4Poly16/32/64/128`), QA CRT encoder, Cantor-basis additive NTT, Merkle trees, and transcript are self-contained in this crate; `p3-maybe-rayon` is used only to toggle Rayon parallelism.
+Use `Sha256Hash` in place of `Blake3Hash` to instantiate the protocol with SHA-256.
 
-## Protocol and parameters
+### Command line
 
-- `CastorPcs::commit` encodes the witness into systematic and parity columns, commits to the column leaves in natural order $0, 1, \dots, cK - 1$, and computes commit-phase row evaluation tags $B_0$ at points derived deterministically from the Merkle root. One `CastorCommitment` (root plus $B_0$) can be reused across multiple openings.
-- `CastorPcs::eval` binds the commitment, statement, and row evaluations before drawing row weights, commits to the folded outer spectrum in an interleaved additive RS table, and pre-locks the joint inner table before sampling distinct outer columns without replacement. A single cubic spectral sumcheck folds the column selectors, evaluation inverse kernel, and row-tag inverse kernels into the first selector block, and exports one constrained linear inner product claim. `verifier()` produces a compact verification key.
-- The inner opening encodes the folded spectrum and static public multipliers over Cantor-basis additive RS domains (default rate $1/8$, with separate dynamic and static Merkle trees at the first stage). Each stage performs binary folding steps with half-table evaluation tags and quadratic sumcheck, transitions across stages with independent column-query and batching rounds, and terminates by checking the short plaintext message directly against local RS re-encoding.
-- `ProximityBudget` and `CastorSecurityBudget` derive query and tag counts under round-by-round soundness at the integer Johnson radius over $\mathbb{F}_{2^{128}}$. The distance bound assumes independently uniform multipliers and rejects parameters that miss the requested budget. These numerical bounds pertain to the interactive model; Fiat–Shamir knowledge soundness requires a separate analysis. Benchmark seeds exist for repeatability.
+The default binary (`main`) derives and prints the outer/inner parameters and RBR security breakdown, runs commit, eval, and verify, and prints per-phase timings and proof-size components:
 
-Both outer and inner openings use sorted, distinct column queries and shared Merkle multiproofs, with optional tree caps authenticated under the corresponding root. Opening bytes equal `CastorProof::to_bytes().len()`, and commitment bytes equal `CastorCommitment::to_bytes().len()` (Merkle root plus $B_0$). Mixed-width commitments bind the witness width in the transcript.
+```text
+cargo run --release -- --help
 
-## Benchmark
+Derive parameters and benchmark the Castor multilinear PCS
 
-Full benchmark tables (`k = 20..30`, `F4Poly32/64/128`, rates `1/2` and `1/4`, `1/8/32`-thread scaling, per-phase timing breakdowns, and proof-size component breakdowns) are available in [`results/castor.md`](results/castor.md) and [`results/castor.csv`](results/castor.csv).
+Usage: main [OPTIONS]
 
-Measured with native release builds (`--r 5 --rbr-bits 100 --radius-mode endpoint --seed 20261119`, default automatic outer distance and rate-$1/8$ multi-stage inner RS opening with `67` inner queries per stage) on an AMD EPYC 9754 host pinned to 32 physical cores on NUMA node 0 (`taskset -c 0-31 --threads 32`), reporting arithmetic means of three verified iterations.
+Options:
+  -m, --m <M>                        Log2 total polynomial size (`N = 2^m`) [default: 20]
+  -r, --r <R>                        Log2 outer matrix row count (`h = 2^r`) [default: 5]
+  -c, --c <C>                        Outer inverse QA code rate (`2` or `4`) [default: 2]
+      --hash <HASH>                  256-bit hash primitive (`blake3` default, `sha256` optional) [default: blake3] [possible values: blake3, sha256]
+      --schedule <SCHEDULE>          Inner Protocol 2 rate-reducing schedule preset [default: balanced] [possible values: balanced, fast, thm53, fixed-rate8]
+      --delta <DELTA>                Optional explicit outer relative distance; auto-derived when omitted
+      --radius-mode <RADIUS_MODE>    Outer strict-Johnson radius mode [default: endpoint] [possible values: endpoint, interior]
+  -l, --rbr-bits <RBR_BITS>          Target pure round-by-round (RBR) security level in bits (0-bit PoW) [default: 100]
+      --main-cap-log <MAIN_CAP_LOG>  Outer Merkle tree cap log-width [default: 0]
+      --rs-cap-log <RS_CAP_LOG>      Inner RS-BEEP Merkle tree cap log-width [default: 0]
+  -t, --threads <THREADS>            Number of Rayon worker threads [default: 8]
+      --warmup <WARMUP>              Warmup iterations before timing [default: 1]
+      --iters <ITERS>                Timed iterations [default: 3]
+      --seed <SEED>                  Deterministic RNG seed [default: 20261119]
+  -h, --help                         Print help
+  -V, --version                      Print version
+```
 
-Input generation and cloning are outside `Commit`. `Commit` includes outer QA encoding, natural-order Merkle tree construction, and commit-phase $B_0$ row tags. `Open` includes computing the claimed evaluation value; `Prover` is `Commit + Open`. `Proof (KiB)` is the full proof size including the reusable commitment (`opening + B_0 + root`, where `B_0 + root` is `16.0–17.5 KiB` at `r = 5`).
+Example run:
 
-### Representative 32-Thread Results (`k = 24, 28, 30`)
+```bash
+cargo run --release -- -m 24 -r 5 -c 2 --hash blake3 --schedule balanced -t 8
+```
 
-| Witness | Rate | k | Setup (s) | Commit (s) | Open (s) | Prover (s) | Verify (ms) | Proof (KiB) | Peak RSS (GiB) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `F4Poly32` | 1/2 | 24 | 0.042 | 0.058 | 0.048 | 0.107 | 0.811 | 305.328 | 0.969 |
-| `F4Poly32` | 1/2 | 28 | 0.640 | 0.872 | 0.905 | 1.776 | 1.036 | 417.484 | 11.419 |
-| `F4Poly32` | 1/2 | 30 | 2.913 | 4.188 | 3.941 | 8.129 | 1.257 | 476.734 | 44.475 |
-| `F4Poly32` | 1/4 | 24 | 0.113 | 0.115 | 0.062 | 0.177 | 0.776 | 261.734 | 1.706 |
-| `F4Poly32` | 1/4 | 28 | 1.833 | 1.830 | 1.070 | 2.899 | 0.800 | 347.609 | 23.181 |
-| `F4Poly32` | 1/4 | 30 | 8.415 | 8.987 | 4.648 | 13.635 | 1.158 | 386.078 | 91.468 |
-| `F4Poly64` | 1/2 | 24 | 0.039 | 0.069 | 0.049 | 0.118 | 1.176 | 329.766 | 1.129 |
-| `F4Poly64` | 1/2 | 28 | 0.627 | 1.037 | 0.917 | 1.954 | 0.916 | 442.922 | 13.404 |
-| `F4Poly64` | 1/2 | 30 | 2.880 | 5.056 | 4.074 | 9.130 | 1.293 | 492.109 | 52.498 |
-| `F4Poly64` | 1/4 | 24 | 0.110 | 0.122 | 0.064 | 0.186 | 0.770 | 264.859 | 1.852 |
-| `F4Poly64` | 1/4 | 28 | 1.798 | 2.011 | 1.106 | 3.117 | 1.002 | 353.328 | 25.208 |
-| `F4Poly64` | 1/4 | 30 | 8.416 | 9.843 | 4.751 | 14.594 | 1.192 | 394.391 | 99.510 |
-| `F4Poly128` | 1/2 | 24 | 0.039 | 0.084 | 0.053 | 0.137 | 1.172 | 361.016 | 1.447 |
-| `F4Poly128` | 1/2 | 28 | 0.628 | 1.426 | 0.980 | 2.406 | 0.889 | 470.859 | 18.379 |
-| `F4Poly128` | 1/2 | 30 | 2.875 | 6.738 | 4.292 | 11.030 | 1.273 | 522.266 | 72.789 |
-| `F4Poly128` | 1/4 | 24 | 0.112 | 0.137 | 0.068 | 0.205 | 0.758 | 271.203 | 2.059 |
-| `F4Poly128` | 1/4 | 28 | 1.799 | 2.407 | 1.163 | 3.570 | 0.805 | 359.609 | 29.152 |
-| `F4Poly128` | 1/4 | 30 | 8.446 | 10.535 | 4.804 | 15.339 | 1.206 | 399.953 | 115.534 |
+For serial execution, disable default features and pass `-t 1`:
 
-### Thread Scaling Summary (`F4Poly32`, `r = 5`)
+```bash
+cargo run --release --no-default-features -- -m 20 -r 5 -c 2 -t 1
+```
 
-Pinned to CPU `0` (`1T`), CPUs `0–7` (`8T`, 1 CCX), and CPUs `0–31` (`32T`, NUMA node 0):
+## Crate layout
 
-| Rate | k | 1T Prover (s) | 8T Prover (s) | 32T Prover (s) | 32T Speedup |
-|---|---:|---:|---:|---:|---:|
-| 1/2 | 24 | 0.870 | 0.152 | 0.107 | 8.16× |
-| 1/2 | 28 | 13.521 | 2.701 | 1.776 | 7.61× |
-| 1/4 | 24 | 1.223 | 0.245 | 0.177 | 6.90× |
-| 1/4 | 28 | 19.587 | 4.154 | 2.899 | 6.76× |
+The crate documentation (`cargo doc --open`) contains a full file map. In short:
+
+| Path | Contents |
+| --- | --- |
+| `src/castor/params/` | `Params` → `CastorConfig`, matrix geometry, strict-Johnson and RBR security budgets |
+| `src/castor/` | Outer QA commitment (`commit`), proof types (`proof`), prover (`prover`), verifier (`verifier`) for Protocols 1 & 3 |
+| `src/protocols/rs_beep/` | Protocol 2 rate-reducing interleaved additive RS folding IOPP (`params`, `proof`, `prover`, `verifier`) |
+| `src/protocols/` | Reusable sub-protocols: `merkle`, `sumcheck`, `ring_switch` |
+| `src/algebra/` | `fields/` (`Poly128`), `qa/` (Algorithm 1 FFT & encoder), `ntt` (Cantor-basis LCH NTT), `multilinear`, `tensor_kernel` |
+| `src/hash/` | 256-bit `HashSpec` (`BLAKE3` + AVX-512 SIMD, `SHA-256`) and tree domains |
+| `src/transcript/` | Chained Fiat–Shamir transcript, commit OOD derivation, with-/without-replacement query samplers |
+| `src/buffer.rs`, `src/metrics.rs` | Hugepage-advised aligned buffers, per-phase timings, and proof-size breakdown |
+| `crates/castor-bench/` | Separate workspace crate for comparative paper benchmarks (excluded from default workspace builds) |
+
+## Benchmarks
+
+Component Criterion microbenchmarks for the core crate live under `benches/`:
+
+```bash
+cargo bench --bench pcs
+cargo bench --bench qa_encode
+cargo bench --bench cantor_ntt
+```
+
+Full comparative paper benchmarks (code encoding, dense PCS scale-up against baselines, thread scaling, and Flock hash-compression SNARKs with Ring-Switching) live in [`crates/castor-bench`](crates/castor-bench) and are orchestrated by [`scripts/run_paper_benchmarks.sh`](scripts/run_paper_benchmarks.sh):
+
+```bash
+MODE=smoke ./scripts/run_paper_benchmarks.sh
+```
+
+## Contributing
+
+Open an issue or pull request on GitHub. Before you push, run:
+
+```sh
+cargo +nightly fmt --all --check
+cargo clippy --all-targets --all-features -- -Dwarnings
+cargo test --release --all-features --all-targets
+cargo test --release --all-features --doc
+```
+
+CI runs these checks, plus serial builds (`--no-default-features`), unused-dependency checks (`cargo-machete`), and spell checking (`typos`).
+
+## License
+
+Dual-licensed under Apache-2.0 or MIT at your option. See [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT).

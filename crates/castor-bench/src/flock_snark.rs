@@ -1,5 +1,5 @@
 //! Table 4 & Figure 3: Unified Flock Boolean-R1CS PIOP (`SHA-256` and `BLAKE3` compression
-//! functions) + standalone Remark 5.5 Ring-Switching (`castor::ring_switch`) + pluggable dense
+//! functions) + standalone Remark 5.5 Ring-Switching (`castor::protocols::ring_switch`) + pluggable dense
 //! `GF(2^128)` multilinear PCS backends (`Binius`, `Blaze`, `Ligerito`, `FRI-Binius`,
 //! `Castor ρ=1/2`, `Castor ρ=1/4`), plus the single-threaded scalar software `Native` baseline.
 //!
@@ -14,41 +14,45 @@
 //!   Lincheck + Ring-Switching + Eval`.
 
 use core::mem::size_of;
-use std::array::from_fn;
-use std::hint::black_box;
-use std::time::Instant;
+use std::{array::from_fn, hint::black_box, time::Instant};
 
-use castor::field::Poly128;
-use castor::hash::{Blake3Hash, Digest, HashSpec, Sha256Hash};
-use castor::ring_switch::{
-    PACKING_DEGREE, PrefixWeightedClaim, RingSwitchProof, ring_switch_prove, ring_switch_verify,
+use castor::{
+    Transcript,
+    algebra::fields::Poly128,
+    hash::{Blake3Hash, Digest, HashSpec, Sha256Hash},
+    protocols::ring_switch::{
+        PACKING_DEGREE, PrefixWeightedClaim, RingSwitchProof, ring_switch_prove, ring_switch_verify,
+    },
 };
-use castor::Transcript;
 use clap::ValueEnum;
-use flock_core::lincheck::{
-    LincheckGrinding, LincheckProof, SkipPoint,
-    prove_padded_capture_z_vec_with_grinding as lincheck_prove,
-    verify_with_grinding as lincheck_verify,
-};
-use flock_core::pcs::ring_switch::build_claim_weights;
-use flock_core::r1cs::{BlockR1cs, WitnessLayout};
-use flock_core::zerocheck::{
-    ZerocheckGrinding, ZerocheckProof,
-    prove_packed_padded_capture_s_hat_v_c_with_grinding as zerocheck_prove,
-    verify_with_grinding as zerocheck_verify,
+use flock_core::{
+    lincheck::{
+        LincheckGrinding, LincheckProof, SkipPoint,
+        prove_padded_capture_z_vec_with_grinding as lincheck_prove,
+        verify_with_grinding as lincheck_verify,
+    },
+    pcs::ring_switch::build_claim_weights,
+    r1cs::{BlockR1cs, WitnessLayout},
+    zerocheck::{
+        ZerocheckGrinding, ZerocheckProof,
+        prove_packed_padded_capture_s_hat_v_c_with_grinding as zerocheck_prove,
+        verify_with_grinding as zerocheck_verify,
+    },
 };
 use flock_field::F128;
 use flock_hash::blake3_compress;
-use flock_prover::r1cs_hashes::blake3::{
-    self as flock_blake3, Compression as Blake3Compression,
+use flock_prover::r1cs_hashes::{
+    blake3::{self as flock_blake3, Compression as Blake3Compression},
+    sha2::{self as flock_sha2, sha256_compress},
 };
-use flock_prover::r1cs_hashes::sha2::{self as flock_sha2, sha256_compress};
 use flock_transcript::challenger::{Challenger, FsChallenger};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{HashChoice, f128_to_poly128, median_f64};
-use crate::pcs::{CommittedHandle, DensePcs, PcsProofBlob};
+use crate::{
+    common::{HashChoice, f128_to_poly128, median_f64},
+    pcs::{CommittedHandle, DensePcs, PcsProofBlob},
+};
 
 /// Standard hash compression function workloads evaluated in Table 4 & Figure 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -76,7 +80,7 @@ impl HashWorkload {
     /// Per-instance log2 witness bit count `m_0` (`15` for SHA-256, `14` for BLAKE3).
     pub fn k_log(self) -> usize {
         match self {
-            Self::Sha256 => flock_sha2::K_LOG, // 15
+            Self::Sha256 => flock_sha2::K_LOG,   // 15
             Self::Blake3 => flock_blake3::K_LOG, // 14
         }
     }
@@ -137,7 +141,11 @@ impl HashBatchInputs {
 /// Measure per-iteration single-threaded (`1T`) scalar software native compression times (ms) over
 /// the exact pre-generated input batch (no dedicated SHA-NI/AVX hash instructions, no message
 /// padding, output XOR-accumulated into `black_box` to prevent dead-code elimination).
-pub fn measure_native_1t_samples(inputs: &HashBatchInputs, warmup: usize, iters: usize) -> Vec<f64> {
+pub fn measure_native_1t_samples(
+    inputs: &HashBatchInputs,
+    warmup: usize,
+    iters: usize,
+) -> Vec<f64> {
     let run_once = || -> u32 {
         match inputs {
             HashBatchInputs::Sha256(batch) => {
@@ -383,12 +391,22 @@ fn run_ring_switch_prove(
     claims: &[PrefixWeightedClaim],
 ) -> Result<(RingSwitchProof, Vec<Poly128>, Poly128, Digest), String> {
     match hash {
-        HashChoice::Blake3 => {
-            ring_switch_prove_typed::<Blake3Hash>(z_poly, param_id, cm_tag, ell_0, frontend_digest, claims)
-        }
-        HashChoice::Sha256 => {
-            ring_switch_prove_typed::<Sha256Hash>(z_poly, param_id, cm_tag, ell_0, frontend_digest, claims)
-        }
+        HashChoice::Blake3 => ring_switch_prove_typed::<Blake3Hash>(
+            z_poly,
+            param_id,
+            cm_tag,
+            ell_0,
+            frontend_digest,
+            claims,
+        ),
+        HashChoice::Sha256 => ring_switch_prove_typed::<Sha256Hash>(
+            z_poly,
+            param_id,
+            cm_tag,
+            ell_0,
+            frontend_digest,
+            claims,
+        ),
     }
 }
 
@@ -402,12 +420,22 @@ fn run_ring_switch_verify(
     proof: &RingSwitchProof,
 ) -> Result<(Vec<Poly128>, Poly128, Digest), String> {
     match hash {
-        HashChoice::Blake3 => {
-            ring_switch_verify_typed::<Blake3Hash>(param_id, cm_tag, ell_0, frontend_digest, claims, proof)
-        }
-        HashChoice::Sha256 => {
-            ring_switch_verify_typed::<Sha256Hash>(param_id, cm_tag, ell_0, frontend_digest, claims, proof)
-        }
+        HashChoice::Blake3 => ring_switch_verify_typed::<Blake3Hash>(
+            param_id,
+            cm_tag,
+            ell_0,
+            frontend_digest,
+            claims,
+            proof,
+        ),
+        HashChoice::Sha256 => ring_switch_verify_typed::<Sha256Hash>(
+            param_id,
+            cm_tag,
+            ell_0,
+            frontend_digest,
+            claims,
+            proof,
+        ),
     }
 }
 
@@ -419,7 +447,11 @@ pub fn prove_flock_snark(
     hash: HashChoice,
 ) -> Result<(FlockSnarkProof, FlockSnarkTimings), String> {
     let r1cs = &circuit.r1cs;
-    assert_eq!(pcs.log_n(), r1cs.m - 7, "PCS log_n must equal packed witness log length");
+    assert_eq!(
+        pcs.log_n(),
+        r1cs.m - 7,
+        "PCS log_n must equal packed witness log length"
+    );
 
     // 1. Witness generation (BatchMajor packed z, a, b, and lincheck stripe).
     let t_wit = Instant::now();
@@ -488,8 +520,18 @@ pub fn prove_flock_snark(
     let t_rs = Instant::now();
     let ab_pt = r1cs.ab_claim_point(lc_claim.r_inner_skip, &lc_claim.r_inner_rest, &x_ab.x_outer);
     let c_pt = r1cs.c_claim_point(SkipPoint::Phi8(zc_claim.z), &zc_claim.r_rest);
-    let claim_ab = build_prefix_claim(ab_pt.z_skip, ab_pt.x_inner_rest[0], &ab_pt.x_outer, lc_claim.w);
-    let claim_c = build_prefix_claim(c_pt.z_skip, c_pt.x_inner_rest[0], &c_pt.x_outer, zc_claim.c_eval);
+    let claim_ab = build_prefix_claim(
+        ab_pt.z_skip,
+        ab_pt.x_inner_rest[0],
+        &ab_pt.x_outer,
+        lc_claim.w,
+    );
+    let claim_c = build_prefix_claim(
+        c_pt.z_skip,
+        c_pt.x_inner_rest[0],
+        &c_pt.x_outer,
+        zc_claim.c_eval,
+    );
     let claims = [claim_ab, claim_c];
 
     let (rs_proof, reduced_point, reduced_value, rs_end_digest) = run_ring_switch_prove(
@@ -594,8 +636,18 @@ pub fn verify_flock_snark(
     let t_rs = Instant::now();
     let ab_pt = r1cs.ab_claim_point(lc_claim.r_inner_skip, &lc_claim.r_inner_rest, &x_ab.x_outer);
     let c_pt = r1cs.c_claim_point(SkipPoint::Phi8(zc_claim.z), &zc_claim.r_rest);
-    let claim_ab = build_prefix_claim(ab_pt.z_skip, ab_pt.x_inner_rest[0], &ab_pt.x_outer, lc_claim.w);
-    let claim_c = build_prefix_claim(c_pt.z_skip, c_pt.x_inner_rest[0], &c_pt.x_outer, zc_claim.c_eval);
+    let claim_ab = build_prefix_claim(
+        ab_pt.z_skip,
+        ab_pt.x_inner_rest[0],
+        &ab_pt.x_outer,
+        lc_claim.w,
+    );
+    let claim_c = build_prefix_claim(
+        c_pt.z_skip,
+        c_pt.x_inner_rest[0],
+        &c_pt.x_outer,
+        zc_claim.c_eval,
+    );
     let claims = [claim_ab, claim_c];
 
     let (reduced_point, reduced_value, rs_end_digest) = run_ring_switch_verify(
@@ -629,9 +681,10 @@ pub fn verify_flock_snark(
 
 #[cfg(test)]
 mod tests {
+    use castor::InnerSchedulePreset;
+
     use super::*;
     use crate::pcs::{PcsBackendConfig, PcsScheme, blaze::BlazePcs, build_pcs};
-    use castor::InnerSchedulePreset;
 
     #[test]
     fn flock_snark_end_to_end_sha256_and_blake3_across_all_pcs_backends() {
@@ -666,7 +719,10 @@ mod tests {
                 let tag = format!("{:?}/{:?}", workload, pcs.scheme());
                 let (proof, timings) =
                     prove_flock_snark(&circuit, &inputs, pcs.as_ref(), cfg.hash).expect(&tag);
-                if matches!(pcs.scheme(), PcsScheme::CastorHalf | PcsScheme::CastorQuarter) {
+                if matches!(
+                    pcs.scheme(),
+                    PcsScheme::CastorHalf | PcsScheme::CastorQuarter
+                ) {
                     assert_ne!(proof.commitment.cm_ell0, [0u8; 32]);
                 }
                 assert!(timings.dense_pcs_share_pct > 0.0 && timings.dense_pcs_share_pct < 100.0);

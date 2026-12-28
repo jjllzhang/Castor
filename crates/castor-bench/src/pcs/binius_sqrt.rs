@@ -3,22 +3,26 @@
 //! Uses proof-size-optimal rectangular matrix dimensions `h × k` (`k / h ≈ q`, balancing the
 //! `k`-element combined message row against `q` opened `h`-element columns), rate-1/2 additive
 //! subspace RS encoding via `flock_core::ntt::AdditiveNttF128`, domain-separated Merkle trees
-//! (`castor::merkle::MerkleTree<H>`, supporting both `BLAKE3` and `SHA-256`), and exact 100-bit
+//! (`castor::protocols::merkle::MerkleTree<H>`, supporting both `BLAKE3` and `SHA-256`), and exact 100-bit
 //! pure-RBR unique-decoding query count (`q = ceil(lambda / log2(4/3)) = 241`, 0-bit PoW).
 
 use std::time::Instant;
 
-use castor::field::{BinaryField, Poly128};
-use castor::hash::{Blake3Hash, HashSpec, Sha256Hash, TreeDomain};
-use castor::merkle::{self, Digest, MerkleTree, MultiOpening};
-use castor::Transcript;
+use castor::{
+    Transcript,
+    algebra::fields::{BinaryField, Poly128},
+    hash::{Blake3Hash, HashSpec, Sha256Hash, TreeDomain},
+    protocols::merkle::{self, Digest, MerkleTree, MultiOpening},
+};
 use flock_core::ntt::AdditiveNttF128;
 use rayon::prelude::*;
 
-use crate::common::{HashChoice, poly128_slice_as_f128, poly128_slice_as_f128_mut};
-use crate::pcs::{
-    CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob, PcsScheme,
-    PcsSecurityAudit, PreparedWitness,
+use crate::{
+    common::{HashChoice, poly128_slice_as_f128, poly128_slice_as_f128_mut},
+    pcs::{
+        CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob,
+        PcsScheme, PcsSecurityAudit, PreparedWitness,
+    },
 };
 
 fn binius_sqrt_shape(log_n: usize, target_bits: usize) -> (usize, usize, usize) {
@@ -258,12 +262,20 @@ impl DensePcs for BiniusSqrtPcs {
 
         let root = c.tree.root();
         let raw_queries = match self.cfg.hash {
-            HashChoice::Blake3 => {
-                self.sample_query_indices::<Blake3Hash>(root, point, value, &combined_row, prefix_transcript)
-            }
-            HashChoice::Sha256 => {
-                self.sample_query_indices::<Sha256Hash>(root, point, value, &combined_row, prefix_transcript)
-            }
+            HashChoice::Blake3 => self.sample_query_indices::<Blake3Hash>(
+                root,
+                point,
+                value,
+                &combined_row,
+                prefix_transcript,
+            ),
+            HashChoice::Sha256 => self.sample_query_indices::<Sha256Hash>(
+                root,
+                point,
+                value,
+                &combined_row,
+                prefix_transcript,
+            ),
         };
         // Deduplicate & sort for minimal Merkle multiproof size.
         let mut unique_queries = raw_queries;
@@ -326,12 +338,20 @@ impl DensePcs for BiniusSqrtPcs {
 
         let root = c.tree.root();
         let mut unique_queries = match self.cfg.hash {
-            HashChoice::Blake3 => {
-                self.sample_query_indices::<Blake3Hash>(root, point, value, &p.combined_row, prefix_transcript)
-            }
-            HashChoice::Sha256 => {
-                self.sample_query_indices::<Sha256Hash>(root, point, value, &p.combined_row, prefix_transcript)
-            }
+            HashChoice::Blake3 => self.sample_query_indices::<Blake3Hash>(
+                root,
+                point,
+                value,
+                &p.combined_row,
+                prefix_transcript,
+            ),
+            HashChoice::Sha256 => self.sample_query_indices::<Sha256Hash>(
+                root,
+                point,
+                value,
+                &p.combined_row,
+                prefix_transcript,
+            ),
         };
         unique_queries.sort_unstable();
         unique_queries.dedup();
@@ -371,7 +391,9 @@ impl DensePcs for BiniusSqrtPcs {
             let col_slice = &p.opened_columns.values[slot * h..(slot + 1) * h];
             let expected = dot_poly128(&w_row, col_slice);
             if expected != encoded_u[col_idx] {
-                return Err(format!("BiniusSqrt consistency check failed at column {col_idx}"));
+                return Err(format!(
+                    "BiniusSqrt consistency check failed at column {col_idx}"
+                ));
             }
         }
 

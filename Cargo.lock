@@ -418,7 +418,6 @@ dependencies = [
  "binius-math",
  "binius-transcript",
  "binius-utils",
- "blake3",
  "bolt-rs",
  "bytemuck",
  "castor",
@@ -434,7 +433,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

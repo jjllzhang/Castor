@@ -1,0 +1,91 @@
+name: Rust
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    name: Build & Test (all features)
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Build
+        run: cargo build --release --verbose --all-features --all-targets
+      - name: Run tests
+        run: cargo test --release --verbose --all-features --all-targets
+      - name: Run doc tests
+        run: cargo test --release --verbose --all-features --doc
+
+  build-serial:
+    runs-on: ubuntu-latest
+    name: Build & Test (no default features)
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Run tests (serial)
+        run: cargo test --release --no-default-features --all-targets
+
+  cargo-clippy:
+    runs-on: ubuntu-latest
+    name: Clippy (all features)
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Clippy Check (all features)
+        run: cargo clippy --all-targets --all-features -- -Dwarnings
+      - name: Clippy Check (serial)
+        run: cargo clippy --all-targets --no-default-features -- -Dwarnings
+
+  cargo-fmt:
+    name: Cargo fmt
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Rustfmt Check
+        run: cargo fmt --all --check
+
+  unused_deps:
+    name: Check for unused dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: machete
+        uses: bnjbvr/cargo-machete@main
+
+  typos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crate-ci/typos@v1
+        with:
+          files: .

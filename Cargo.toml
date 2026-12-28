@@ -1,12 +1,56 @@
 [workspace]
 members = [".", "crates/castor-bench"]
+default-members = ["."]
 resolver = "2"
 
 [package]
 name = "castor"
 version = "0.1.0"
 edition = "2024"
+description = "A multilinear polynomial commitment scheme from binary quasi-abelian codes and rate-reducing additive Reed–Solomon IOPPs"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/jjllzhang/Castor"
+readme = "README.md"
+keywords = ["cryptography", "zkp", "pcs", "reed-solomon", "binary-fields"]
+categories = ["cryptography", "algorithms"]
+
+default-run = "main"
+rust-version = "1.89"
+
+[lints.clippy]
+# All default clippy lints (correctness, suspicious, style, complexity, perf)
+all = { level = "warn", priority = -1 }
+
+# Nursery lints
+nursery = { level = "warn", priority = -1 }
+doc_markdown = "allow"
+significant_drop_tightening = "allow"
+missing_const_for_fn = "allow"
+redundant_pub_crate = "allow"
+option_if_let_else = "allow"
+
+# Pedantic lints with math/cryptography-friendly allows
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+default_trait_access = "allow"
+module_name_repetitions = "allow"
+missing_safety_doc = "allow"
+many_single_char_names = "allow"
+should_panic_without_expect = "allow"
+suboptimal_flops = "allow"
+similar_names = "allow"
+redundant_closure_for_method_calls = "allow"
+too_many_lines = "allow"
+inline_always = "allow"
+unreadable_literal = "allow"
+wildcard_imports = "allow"
+items_after_statements = "allow"
 
 [features]
 default = ["parallel"]
@@ -23,11 +67,33 @@ sha2 = { version = "0.10", features = ["asm"] }
 [dev-dependencies]
 criterion = "0.8"
 
+[profile.dev]
+debug = 1
+opt-level = 1
+codegen-units = 16
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
+debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+[profile.samply]
+inherits = "release"
+lto = "thin"
+
 [[bench]]
-name = "pcs_comparison"
+name = "pcs"
+harness = false
+
+[[bench]]
+name = "qa_encode"
+harness = false
+
+[[bench]]
+name = "cantor_ntt"
 harness = false

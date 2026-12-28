@@ -3,28 +3,30 @@
 
 use std::time::Instant;
 
-use castor::field::Poly128;
-use castor::hash::{Blake3Hash, HashSpec, Sha256Hash};
-use flock_core::merkle::cap_layer;
-use flock_core::pcs::ligerito::{
-    LigeritoProfile, LigeritoSecurityConfig, ProverConfig, VerifierConfig,
+use castor::{
+    algebra::fields::Poly128,
+    hash::{Blake3Hash, HashSpec, Sha256Hash},
 };
-use flock_core::pcs::{
-    BatchOpeningProofLigerito, Commitment, DirectEqInd, LOG_PACKING, OpeningGrinding,
-    PackedDirectClaim, PackedDirectClaimRef, PcsParams, ProverData, commit as flock_commit,
-    open_batch_mixed_ligerito_with_precomputed_s_hat_v_and_grinding,
-    verify_opening_batch_ligerito_mixed_with_grinding,
+use flock_core::{
+    merkle::cap_layer,
+    pcs::{
+        BatchOpeningProofLigerito, Commitment, DirectEqInd, LOG_PACKING, OpeningGrinding,
+        PackedDirectClaim, PackedDirectClaimRef, PcsParams, ProverData, commit as flock_commit,
+        ligerito::{LigeritoProfile, LigeritoSecurityConfig, ProverConfig, VerifierConfig},
+        open_batch_mixed_ligerito_with_precomputed_s_hat_v_and_grinding,
+        verify_opening_batch_ligerito_mixed_with_grinding,
+    },
+    zerocheck::PaddingSpec,
 };
-use flock_core::zerocheck::PaddingSpec;
 use flock_field::F128;
 use flock_transcript::challenger::{Challenger, FsChallenger};
 
-use crate::common::{
-    HashChoice, evaluate_multilinear_lsb, poly128_slice_as_f128, poly128_to_f128,
-};
-use crate::pcs::{
-    CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob, PcsScheme,
-    PcsSecurityAudit, PreparedWitness,
+use crate::{
+    common::{HashChoice, evaluate_multilinear_lsb, poly128_slice_as_f128, poly128_to_f128},
+    pcs::{
+        CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob,
+        PcsScheme, PcsSecurityAudit, PreparedWitness,
+    },
 };
 
 struct LigeritoCommitted {
@@ -44,7 +46,15 @@ pub struct LigeritoPcs {
 fn derive_ligerito_fast100(
     log_n: usize,
     cfg: PcsBackendConfig,
-) -> Result<(PcsParams, ProverConfig, VerifierConfig, LigeritoSecurityConfig), String> {
+) -> Result<
+    (
+        PcsParams,
+        ProverConfig,
+        VerifierConfig,
+        LigeritoSecurityConfig,
+    ),
+    String,
+> {
     if cfg.target_security_bits != 100 {
         return Err(format!(
             "Ligerito Fast100 targets 100-bit pure RBR (requested {})",
@@ -85,7 +95,11 @@ pub fn audit_ligerito(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
                 log_n,
                 available: true,
                 na_reason: None,
-                code_rate: format!("1/{} (ladder: {})", 1usize << pv.log_inv_rates[0], rates.join("->")),
+                code_rate: format!(
+                    "1/{} (ladder: {})",
+                    1usize << pv.log_inv_rates[0],
+                    rates.join("->")
+                ),
                 rows: 1usize << pv.initial_k,
                 cols: 1usize << pv.initial_log_msg_cols,
                 codeword_cols: pcs_params.n_positions(),
@@ -95,7 +109,8 @@ pub fn audit_ligerito(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
                 setup_failure_bits: None,
                 commit_ood_bits: None,
                 commit_binding_list_size: "Johnson list (L0 OOD=0; recursive OOD=2)".to_string(),
-                soundness_regime: "Johnson list decoding + OOD (flock Fast100, F256 fold)".to_string(),
+                soundness_regime: "Johnson list decoding + OOD (flock Fast100, F256 fold)"
+                    .to_string(),
                 query_counts: pv.queries.clone(),
                 notes: format!(
                     "m_flock={}, initial_k={}, recursive_ks={:?}, cap_depth={}, levels={}",
