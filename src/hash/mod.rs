@@ -516,7 +516,8 @@ mod tests {
             .collect();
         let mut level_out = vec![[0u8; 32]; 37];
         H::hash_node_level_indexed(&k_node1, &children, 100, &mut level_out);
-        for (i, pair) in children.chunks_exact(2).enumerate() {
+        let (pairs, _) = children.as_chunks::<2>();
+        for (i, pair) in pairs.iter().enumerate() {
             assert_eq!(
                 level_out[i],
                 H::hash_node_indexed(&k_node1, &pair[0], &pair[1], 100 + i as u64)
@@ -528,10 +529,9 @@ mod tests {
         }
 
         // Arbitrary indexed pairs path
-        let pairs: Vec<[Digest; 2]> = children.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let indices: Vec<u64> = (0..37).map(|i| i as u64 * 17 + 5).collect();
         let mut pairs_out = vec![[0u8; 32]; 37];
-        H::hash_node_pairs_indexed(&k_node1, &pairs, &indices, &mut pairs_out);
+        H::hash_node_pairs_indexed(&k_node1, pairs, &indices, &mut pairs_out);
         for i in 0..37 {
             assert_eq!(
                 pairs_out[i],

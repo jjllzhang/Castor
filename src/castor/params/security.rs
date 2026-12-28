@@ -388,9 +388,9 @@ pub fn fold_round_bits(
         return (0.0, 1.0);
     }
     let mut best_bits = 0.0_f64;
-    let mut best_theta = (0.5 * (lo + hi)).exp2();
+    let mut best_theta = f64::midpoint(lo, hi).exp2();
     for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
+        let mid = f64::midpoint(lo, hi);
         let theta = mid.exp2();
         let b1 = fold_eps_bits(list_bound, radius, half_vars, fold_tags, theta);
         let b2 = -(theta + extra2).log2();

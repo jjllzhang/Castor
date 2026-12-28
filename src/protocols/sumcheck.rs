@@ -47,7 +47,8 @@ fn add3(a: [F; 3], b: [F; 3]) -> [F; 3] {
 
 #[inline]
 fn fold_chunk_uninit(src: &[F], dst: &mut [MaybeUninit<F>], point: F) {
-    for (d, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
+    let (pairs, _) = src.as_chunks::<2>();
+    for (d, pair) in dst.iter_mut().zip(pairs) {
         d.write(pair[0] + point * (pair[0] + pair[1]));
     }
 }

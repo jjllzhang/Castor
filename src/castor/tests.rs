@@ -138,13 +138,13 @@ fn protocol3_batch_eval_independent_and_joint_roundtrip() {
 
     // 1) Independent commitments mode
     let mut cms = Vec::new();
-    let mut datas = Vec::new();
+    let mut table_data = Vec::new();
     for w in &witnesses {
         let (cm, d) = pcs.commit(w.clone()).unwrap();
         cms.push(cm);
-        datas.push(d);
+        table_data.push(d);
     }
-    let data_refs: Vec<&CommitmentData<Blake3Hash>> = datas.iter().collect();
+    let data_refs: Vec<&CommitmentData<Blake3Hash>> = table_data.iter().collect();
     let cm_refs: Vec<&CastorCommitment> = cms.iter().collect();
 
     let mut pt = Transcript::<Blake3Hash>::new(b"p3/indep");

@@ -61,14 +61,14 @@ fn run_batch_opening_suite<H: HashSpec>(num_tables: usize, num_claims: usize) {
 
     // Independent commitments mode
     let mut cms = Vec::with_capacity(num_tables);
-    let mut datas = Vec::with_capacity(num_tables);
+    let mut table_data = Vec::with_capacity(num_tables);
     for w in &witnesses {
         let (cm, d) = pcs.commit(w.clone()).unwrap();
         cms.push(cm);
-        datas.push(d);
+        table_data.push(d);
     }
     let cm_refs: Vec<&CastorCommitment> = cms.iter().collect();
-    let data_refs: Vec<&CommitmentData<H>> = datas.iter().collect();
+    let data_refs: Vec<&CommitmentData<H>> = table_data.iter().collect();
 
     let mut pt = Transcript::<H>::new(b"castor/batch-indep");
     let (proof_indep, _) = pcs

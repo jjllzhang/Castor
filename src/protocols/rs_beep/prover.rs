@@ -38,8 +38,7 @@ impl<H: HashSpec> InterleavedRsTable<H> {
         log_blowup: usize,
         domain: TreeDomain,
     ) -> Self {
-        assert!(!vectors.is_empty());
-        let vec_len = vectors[0].len();
+        let vec_len = vectors.first().expect("at least one vector").len();
         assert!(vec_len.is_power_of_two());
         let rows_per_vec = 1usize << step_interleave;
         assert_eq!(vec_len % rows_per_vec, 0);

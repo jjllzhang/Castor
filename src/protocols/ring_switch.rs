@@ -808,7 +808,8 @@ fn quad_sumcheck_fold_inplace(values: &mut Vec<F>, r: F) {
             }
             return;
         }
-        for (d, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        let (pairs, _) = src.as_chunks::<2>();
+        for (d, pair) in dst.iter_mut().zip(pairs) {
             d.write(pair[0] + r * (pair[0] + pair[1]));
         }
     };
