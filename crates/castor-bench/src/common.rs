@@ -41,7 +41,6 @@ pub enum ScheduleArg {
     Balanced,
     Fast,
     Asymptotic,
-    FixedRate8,
 }
 
 impl ScheduleArg {
@@ -50,7 +49,6 @@ impl ScheduleArg {
             Self::Balanced => "balanced",
             Self::Fast => "fast",
             Self::Asymptotic => "asymptotic",
-            Self::FixedRate8 => "fixed-rate8",
         }
     }
 }
@@ -61,7 +59,6 @@ impl From<ScheduleArg> for InnerSchedulePreset {
             ScheduleArg::Balanced => InnerSchedulePreset::Balanced,
             ScheduleArg::Fast => InnerSchedulePreset::Fast,
             ScheduleArg::Asymptotic => InnerSchedulePreset::Asymptotic,
-            ScheduleArg::FixedRate8 => InnerSchedulePreset::FixedRate8,
         }
     }
 }

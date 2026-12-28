@@ -74,7 +74,6 @@ fn parse_schedules(s: &str) -> Vec<(&'static str, InnerSchedulePreset)> {
             "balanced" => ("balanced", InnerSchedulePreset::Balanced),
             "fast" => ("fast", InnerSchedulePreset::Fast),
             "asymptotic" => ("asymptotic", InnerSchedulePreset::Asymptotic),
-            "fixed-rate8" => ("fixed-rate8", InnerSchedulePreset::FixedRate8),
             other => panic!("unknown schedule '{other}'"),
         })
         .collect()

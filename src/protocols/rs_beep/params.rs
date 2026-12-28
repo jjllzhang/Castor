@@ -18,8 +18,6 @@ pub enum InnerSchedulePreset {
     Fast,
     /// Asymptotic logarithmic schedule: `kappa = ceil(log2 ell)`, `r_1 = 2`, `Delta r = ceil(kappa/2)`.
     Asymptotic,
-    /// Constant rate `1/8` (`kappa = 3, r = 3, K_S <= 128`) for comparison against rate reduction.
-    FixedRate8,
 }
 
 impl InnerSchedulePreset {
@@ -28,7 +26,6 @@ impl InnerSchedulePreset {
             Self::Balanced => "balanced",
             Self::Fast => "fast",
             Self::Asymptotic => "asymptotic",
-            Self::FixedRate8 => "fixed-rate8",
         }
     }
 }
@@ -102,7 +99,7 @@ pub struct RsBeepBudget {
 
 impl RsBeepSchedule {
     /// Derive a concrete pure-RBR multi-stage schedule for `(ell, log_cols, log_inv_rate)`
-    /// from one of the built-in presets (`Balanced`, `Fast`, `Asymptotic`, `FixedRate8`).
+    /// from one of the built-in presets (`Balanced`, `Fast`, `Asymptotic`).
     pub fn from_preset(
         preset: InnerSchedulePreset,
         ell: usize,
@@ -144,7 +141,6 @@ impl RsBeepSchedule {
                 }
                 (ks, rs, kappa.saturating_sub(1))
             }
-            InnerSchedulePreset::FixedRate8 => (vec![3; 12], vec![3; 12], 7),
         };
 
         let mut stages = Vec::new();

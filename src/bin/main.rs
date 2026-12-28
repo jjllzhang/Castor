@@ -40,7 +40,6 @@ enum ScheduleChoice {
     Balanced,
     Fast,
     Asymptotic,
-    FixedRate8,
 }
 
 impl From<ScheduleChoice> for InnerSchedulePreset {
@@ -49,7 +48,6 @@ impl From<ScheduleChoice> for InnerSchedulePreset {
             ScheduleChoice::Balanced => Self::Balanced,
             ScheduleChoice::Fast => Self::Fast,
             ScheduleChoice::Asymptotic => Self::Asymptotic,
-            ScheduleChoice::FixedRate8 => Self::FixedRate8,
         }
     }
 }

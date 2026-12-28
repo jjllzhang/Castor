@@ -16,7 +16,6 @@ fn rate_reducing_presets_meet_100bit_rbr_across_n20_to_n30() {
         InnerSchedulePreset::Balanced,
         InnerSchedulePreset::Fast,
         InnerSchedulePreset::Asymptotic,
-        InnerSchedulePreset::FixedRate8,
     ] {
         for ell in [20usize, 24, 28, 30] {
             let log_cols = ell - 5;

@@ -25,7 +25,7 @@ Castor commits to a Boolean evaluation table of size $N = h \cdot k = 2^m$ over 
 
 - **Outer QA commitment**: encodes columns with the binary QA FFT encoder (pure-XOR inner layers plus one top $\mathbb{F}_4$ layer) at inverse rate $`c \in \{2, 4\}`$, commits columns in natural order with a domain-separated Merkle tree (`BLAKE3` default, `SHA-256` optional), and attaches commit-phase out-of-domain (OOD) row tags ($t = 2$ by default).
 - **Single and batch opening**: folds rows virtually without materializing an $O(N)$ weight matrix, pre-locks the folded spectrum in a Stage-1 interleaved additive RS table before sampling distinct outer columns without replacement, runs a single cubic spectral sumcheck, and hands off to the inner RS-BEEP IOPP. Supports both independent commitments (`batch_eval_independent`) and single-tree joint commitments (`commit_joint` / `batch_eval_joint`).
-- **Rate-reducing inner IOPP (`rs_beep`)**: recursively folds interleaved Cantor-basis additive RS codewords across configurable rate-reducing schedules (`balanced`, `fast`, `asymptotic`, `fixed-rate8`) and checks the terminal message directly at the queried points in $O(q_S K_S)$ time.
+- **Rate-reducing inner IOPP (`rs_beep`)**: recursively folds interleaved Cantor-basis additive RS codewords across configurable rate-reducing schedules (`balanced`, `fast`, `asymptotic`) and checks the terminal message directly at the queried points in $O(q_S K_S)$ time.
 - **Ring-Switching**: includes a standalone `protocols::ring_switch` reduction packing narrow $\mathbb{F}_2$ witnesses into `Poly128` (`BatchMajor`, 128 bits per field element) for prefix-weighted evaluation claims.
 - **Soundness**: `CastorConfig::derive` enforces pure round-by-round (RBR) soundness at the strict integer Johnson radius with 0-bit proof of work across setup distance failure, commit OOD uniqueness, code switching, and every inner stage.
 
@@ -113,7 +113,7 @@ Options:
   -r, --r <R>                        Log2 outer matrix row count (`h = 2^r`) [default: 5]
   -c, --c <C>                        Outer inverse QA code rate (`2` or `4`) [default: 2]
       --hash <HASH>                  256-bit hash primitive (`blake3` default, `sha256` optional) [default: blake3] [possible values: blake3, sha256]
-      --schedule <SCHEDULE>          Inner RS-BEEP rate-reducing schedule preset [default: balanced] [possible values: balanced, fast, asymptotic, fixed-rate8]
+      --schedule <SCHEDULE>          Inner RS-BEEP rate-reducing schedule preset [default: balanced] [possible values: balanced, fast, asymptotic]
       --delta <DELTA>                Optional explicit outer relative distance; auto-derived when omitted
       --radius-mode <RADIUS_MODE>    Outer strict-Johnson radius mode [default: endpoint] [possible values: endpoint, interior]
   -l, --rbr-bits <RBR_BITS>          Target pure round-by-round (RBR) security level in bits (0-bit PoW) [default: 100]

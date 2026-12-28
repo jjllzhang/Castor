@@ -2,7 +2,7 @@
 //!
 //! Features:
 //! - Arbitrary per-stage schedules `(kappa_i, r_i, e_i, q_i)` with built-in presets
-//!   (`Balanced`, `Fast`, `Asymptotic`, `FixedRate8`).
+//!   (`Balanced`, `Fast`, `Asymptotic`).
 //! - Stage 0: joint `(c * h_1) × K_1` interleaved additive RS table via
 //!   separate dynamic and static multiplier Merkle trees.
 //! - Virtual row folding (`t_fold = 4` default) with half-table OOD tags and quadratic sumcheck.

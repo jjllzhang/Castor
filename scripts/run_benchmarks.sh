@@ -13,7 +13,7 @@ cd "$ROOT_DIR"
 
 MODE="${MODE:-full}"               # full | smoke
 HASH="${HASH:-blake3}"             # blake3 | sha256
-SCHEDULE="${SCHEDULE:-balanced}"   # balanced | fast | asymptotic | fixed-rate8
+SCHEDULE="${SCHEDULE:-balanced}"   # balanced | fast | asymptotic
 SCHEMES="${SCHEMES:-all}"          # all | comma-separated scheme IDs
 SUITES="${SUITES:-audit,codes,pcs_scale,pcs_threads,snark}"
 NUMA_CPUS="${NUMA_CPUS:-0-31}"     # pin to a single 32-core NUMA node
