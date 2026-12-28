@@ -9,7 +9,7 @@ use crate::{
     CastorError, ChallengeField as F, Transcript,
     algebra::{
         fields::BinaryField,
-        multilinear::{dot, eq_table, tensor_product},
+        multilinear::{dot, eq_table, tensor_product_scaled_add_into},
         ntt::{eval_at_index, eval_point_for_index},
     },
     hash::{Digest, HashSpec, TreeDomain},
@@ -245,12 +245,15 @@ impl RsBeepVerifier {
                 transcript.absorb_fields(b"beep-final-message", &proof.final_message);
                 let final_len = 1usize << cur_vars;
                 let mut u_final = F::zero_vec(final_len);
+                let mut scratch = F::zero_vec(final_len);
                 for term in &terms {
                     debug_assert_eq!(term.factors.len(), cur_vars);
-                    let t = tensor_product(&term.factors);
-                    for (dst, &val) in u_final.iter_mut().zip(&t) {
-                        *dst += term.coeff * val;
-                    }
+                    tensor_product_scaled_add_into(
+                        &mut u_final,
+                        &mut scratch,
+                        term.coeff,
+                        &term.factors,
+                    );
                 }
                 if dot(&u_final, &proof.final_message) != mu {
                     return Err(InvalidProof("RS-BEEP final linear inner product"));

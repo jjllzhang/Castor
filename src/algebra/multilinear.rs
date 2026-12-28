@@ -282,6 +282,112 @@ pub(crate) fn tensor_product(factors: &[[F; 2]]) -> Vec<F> {
     table
 }
 
+#[inline]
+fn tensor_expand_general_slice(low: &mut [F], high: &mut [F], lo_val: F, hi_val: F) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use crate::algebra::fields::poly128::avx512::{
+            broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
+        };
+        let (lo_c, lo_t) = low.as_chunks_mut::<4>();
+        let (hi_c, hi_t) = high.as_chunks_mut::<4>();
+        unsafe {
+            let lv_b = broadcast_128x4(lo_val);
+            let lv_s = prep_sum_128x4(lv_b);
+            let hv_b = broadcast_128x4(hi_val);
+            let hv_s = prep_sum_128x4(hv_b);
+            for (lo, hi) in lo_c.iter_mut().zip(hi_c) {
+                let x = load_128x4(lo.as_ptr());
+                store_128x4(hi.as_mut_ptr(), mul_128x4_prepped(x, hv_b, hv_s));
+                store_128x4(lo.as_mut_ptr(), mul_128x4_prepped(x, lv_b, lv_s));
+            }
+        }
+        for (lo, hi) in lo_t.iter_mut().zip(hi_t) {
+            *hi = *lo * hi_val;
+            *lo *= lo_val;
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    )))]
+    for (lo, hi) in low.iter_mut().zip(high) {
+        *hi = *lo * hi_val;
+        *lo *= lo_val;
+    }
+}
+
+#[inline]
+fn xor_add_slice_inplace(dst: &mut [F], src: &[F]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use core::arch::x86_64::_mm512_xor_si512;
+
+        use crate::algebra::fields::poly128::avx512::{load_128x4, store_128x4};
+        let (dc, dt) = dst.as_chunks_mut::<4>();
+        let (sc, st) = src.as_chunks::<4>();
+        unsafe {
+            for (d, s) in dc.iter_mut().zip(sc) {
+                let dv = load_128x4(d.as_ptr());
+                let sv = load_128x4(s.as_ptr());
+                store_128x4(d.as_mut_ptr(), _mm512_xor_si512(dv, sv));
+            }
+        }
+        for (d, &s) in dt.iter_mut().zip(st) {
+            *d += s;
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    )))]
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += s;
+    }
+}
+
+/// Accumulate `coeff * (⊗_k [lo_k, hi_k])` into `dst` (length `1 << factors.len()`) using
+/// a reusable `scratch` buffer of the same length, accelerated with AVX-512 (`VPCLMULQDQ`).
+pub(crate) fn tensor_product_scaled_add_into(
+    dst: &mut [F],
+    scratch: &mut [F],
+    coeff: F,
+    factors: &[[F; 2]],
+) {
+    let total = 1usize << factors.len();
+    debug_assert_eq!(dst.len(), total);
+    debug_assert_eq!(scratch.len(), total);
+    if coeff == F::ZERO {
+        return;
+    }
+    scratch[0] = coeff;
+    for (axis, &[lo, hi]) in factors.iter().enumerate() {
+        let width = 1usize << axis;
+        let (low, high) = scratch[..2 * width].split_at_mut(width);
+        if lo + hi == F::ONE {
+            eq_expand_slice(low, high, hi);
+        } else {
+            tensor_expand_general_slice(low, high, lo, hi);
+        }
+    }
+    xor_add_slice_inplace(dst, scratch);
+}
+
 /// Evaluate all `height` rows of a column-interleaved `Poly128` matrix at `points` in a
 /// **single parallel pass** using 2D split-eq and AVX-512 deferred reduction.
 ///
@@ -875,6 +981,42 @@ mod tests {
                 exp_mu += w * (tags[idx][0] + alpha * (tags[idx][0] + tags[idx][1]));
             }
             assert_eq!(dot(&folded_m, &updated_u), exp_mu);
+        }
+    }
+
+    #[test]
+    fn tensor_product_scaled_add_matches_naive() {
+        let mut rng = StdRng::seed_from_u64(0x7E57_F001);
+        for vars in [0usize, 1, 2, 3, 4, 8] {
+            let n = 1usize << vars;
+            let mut got = F::zero_vec(n);
+            let mut expected = F::zero_vec(n);
+            let mut scratch = F::zero_vec(n);
+
+            for term_idx in 0..12 {
+                let coeff = if term_idx == 5 {
+                    F::ZERO
+                } else {
+                    F::random(&mut rng)
+                };
+                let factors: Vec<[F; 2]> = (0..vars)
+                    .map(|j| {
+                        if (term_idx + j) % 2 == 0 {
+                            let x = F::random(&mut rng);
+                            [F::ONE + x, x]
+                        } else {
+                            [F::random(&mut rng), F::random(&mut rng)]
+                        }
+                    })
+                    .collect();
+
+                tensor_product_scaled_add_into(&mut got, &mut scratch, coeff, &factors);
+                let t = tensor_product(&factors);
+                for (dst, &val) in expected.iter_mut().zip(&t) {
+                    *dst += coeff * val;
+                }
+            }
+            assert_eq!(got, expected, "mismatch at vars={vars}");
         }
     }
 }

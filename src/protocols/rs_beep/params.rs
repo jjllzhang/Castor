@@ -12,9 +12,9 @@ use crate::{
 /// Built-in inner rate-reducing schedule presets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InnerSchedulePreset {
-    /// Balanced (`balanced`): `kappa = [3, 4, 4, ...]`, `r = [3, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+    /// Balanced (`balanced`): `kappa = [3, 4, 4, ...]`, `r = [3, 4, 6, 8, 10, ...]`, `K_S <= 256`.
     Balanced,
-    /// Fast prover (`fast`): `kappa = [3, 4, 4, ...]`, `r = [2, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+    /// Fast prover (`fast`): `kappa = [3, 4, 4, ...]`, `r = [2, 4, 6, 8, 10, ...]`, `K_S <= 256`.
     Fast,
     /// Asymptotic logarithmic schedule: `kappa = ceil(log2 ell)`, `r_1 = 2`, `Delta r = ceil(kappa/2)`.
     Asymptotic,
@@ -122,12 +122,12 @@ impl RsBeepSchedule {
             InnerSchedulePreset::Balanced => (
                 vec![3, 4, 4, 4, 4, 4, 4, 4],
                 vec![3, 4, 6, 8, 10, 12, 14, 16],
-                6,
+                8,
             ),
             InnerSchedulePreset::Fast => (
                 vec![3, 4, 4, 4, 4, 4, 4, 4],
                 vec![2, 4, 6, 8, 10, 12, 14, 16],
-                6,
+                8,
             ),
             InnerSchedulePreset::Asymptotic => {
                 let kappa = (ell.max(4) as f64).log2().ceil() as usize;
