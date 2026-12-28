@@ -15,7 +15,7 @@ impl CommitTimings {
 
 /// Component sizes in the fixed-geometry opening proof encoding (`CastorProof::to_bytes`).
 ///
-/// Strictly excludes the commitment `cm = (rt, U)` per §7.2 (opening proof size `|pi|`).
+/// Strictly excludes the commitment `cm = (rt, U)` (opening proof size `|pi|`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProofSizeBreakdown {
     /// Outer virtual row folding messages: `(2 * t_fold + 2) * a` field elements.
@@ -32,7 +32,7 @@ pub struct ProofSizeBreakdown {
     pub cubic_sumcheck: usize,
     /// Cubic sumcheck endpoint claims `(y_hat, y_2..y_c)` (`c` field elements).
     pub endpoint_claims: usize,
-    /// Inner rate-reducing RS IOPP proof (`Protocol 2`).
+    /// Inner rate-reducing RS IOPP proof (`rs_beep`).
     pub inner_opening: usize,
 }
 

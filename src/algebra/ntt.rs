@@ -149,7 +149,7 @@ pub(crate) fn eval_point_for_index(index: usize, log_k: usize) -> Vec<F> {
 }
 
 /// Evaluate `encode(coeffs, _)[index]` directly in `O(coeffs.len())` time without allocating
-/// the full codeword (used by the terminal stage verifier of Protocol 2).
+/// the full codeword (used by the terminal stage verifier of RS-BEEP).
 pub(crate) fn eval_at_index(coeffs: &[F], index: usize) -> F {
     let k = coeffs.len();
     debug_assert!(k.is_power_of_two());

@@ -1,5 +1,5 @@
-//! Binary extension field interface (`BinaryField`) and the paper's `Poly128` polynomial-basis
-//! field `GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)` with embedded `F_4` subfield (§4 & §7.1).
+//! Binary extension field interface (`BinaryField`) and the `Poly128` polynomial-basis
+//! field `GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)` with embedded `F_4` subfield.
 
 use core::{
     fmt,

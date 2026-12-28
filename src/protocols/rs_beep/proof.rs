@@ -1,4 +1,4 @@
-//! Proof data structures and canonical wire serialization for Protocol 2.
+//! Proof data structures and canonical wire serialization for RS-BEEP.
 
 use crate::{
     ChallengeField as F,
@@ -6,7 +6,7 @@ use crate::{
     protocols::merkle::{MultiOpening, write_fields},
 };
 
-/// Messages sent in one binary virtual row folding step (Protocol 1 Step 2 and Protocol 2 Step 1).
+/// Messages sent in one binary virtual row folding step (outer and inner folding).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BeepFoldStep {
     /// `t_fold` pairs `(b_{0, tau}, b_{1, tau})` on the two halves.
@@ -48,7 +48,7 @@ impl RsBeepStageProof {
     }
 }
 
-/// Complete proof for Protocol 2 (rate-reducing additive RS IOPP).
+/// Complete proof for the inner rate-reducing additive RS IOPP (`rs_beep`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RsBeepProof {
     pub stage0_folds: Vec<BeepFoldStep>,

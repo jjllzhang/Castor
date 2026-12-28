@@ -1,6 +1,6 @@
-//! Table 4 & Figure 3 benchmark binary: unified Flock Boolean-R1CS PIOP (`SHA-256` and `BLAKE3`
-//! compression functions) + standalone Remark 5.5 Ring-Switching + pluggable dense `GF(2^128)`
-//! multilinear PCS backends, compared against single-threaded scalar software `Native` hashing.
+//! Unified Flock Boolean-R1CS PIOP (`SHA-256` and `BLAKE3` compression functions) + standalone
+//! Ring-Switching + pluggable dense `GF(2^128)` multilinear PCS backends benchmark, compared
+//! against single-threaded scalar software `Native` hashing.
 //!
 //! Spawns isolated `--worker` subprocesses per `(workload, kappa, scheme, threads)` point so Linux
 //! `wait4` reports exact Peak RSS (`ru_maxrss`) and catches `N/A` / `OOM` cleanly.
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Parser, Debug)]
 #[command(
     name = "bench_flock_snark",
-    about = "Table 4 & Figure 3: Flock SHA-256 / BLAKE3 SNARK benchmark across binary-field PCS backends"
+    about = "Flock SHA-256 / BLAKE3 SNARK benchmark across binary-field PCS backends"
 )]
 struct Args {
     /// Comma-separated hash workloads (sha256,blake3).
@@ -35,7 +35,7 @@ struct Args {
     #[arg(long, default_value = "10,12,14,16,18")]
     kappas: String,
 
-    /// Representative batch exponent for Table 4 summary (K_* = 2^kstar, default 18).
+    /// Representative batch exponent for Markdown summary (K_* = 2^kstar, default 18).
     #[arg(long, default_value_t = 18)]
     kstar: usize,
 
@@ -569,27 +569,27 @@ fn main() {
         }
     }
 
-    // Print exact Table 4 Markdown summary for kstar (if present; otherwise largest kappa).
-    let table4_kappa = if kappas.contains(&args.kstar) {
+    // Print Markdown summary for kstar (if present; otherwise largest kappa).
+    let summary_kappa = if kappas.contains(&args.kstar) {
         args.kstar
     } else {
         *kappas.last().unwrap()
     };
 
     println!(
-        "\n### Table 4: Flock Standard Hash Compression SNARKs (median over iters={}, K_* = 2^{}, hash={}, {}T, lambda={}b pure RBR, 0-bit PoW)\n",
+        "\n### Flock Hash Compression SNARK Summary (median over iters={}, K_* = 2^{}, hash={}, {}T, lambda={}b pure RBR, 0-bit PoW)\n",
         args.iters,
-        table4_kappa,
+        summary_kappa,
         args.hash.as_str(),
         args.mt_threads,
         args.security_bits
     );
     for &workload in &workloads {
-        if let Some(nat) = native_map.get(&(workload.as_str().to_string(), table4_kappa)) {
+        if let Some(nat) = native_map.get(&(workload.as_str().to_string(), summary_kappa)) {
             println!(
                 "- Native 1T scalar software `{}` (K=2^{}): **{:.2} M/s** (`T_native,1T = {:.3} ms`)",
                 workload.display_name(),
-                table4_kappa,
+                summary_kappa,
                 nat.native_1t_mops,
                 nat.native_1t_ms
             );
@@ -601,7 +601,7 @@ fn main() {
         args.mt_threads
     );
     println!("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
-    for r in rows.iter().filter(|r| r.kappa == table4_kappa) {
+    for r in rows.iter().filter(|r| r.kappa == summary_kappa) {
         let k_batch = (1usize << r.kappa) as f64;
         if r.t1.status == "OK" {
             let ratio = r.t1.total_prove_ms / r.native_1t_ms;

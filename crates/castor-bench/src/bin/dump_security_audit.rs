@@ -1,4 +1,4 @@
-//! Section 7.1 Concrete Security & Parameter Audit Exporter.
+//! Concrete Security & Parameter Audit Exporter.
 //!
 //! Exports complete per-scale concrete security parameters, RBR bounds, setup failure probability
 //! bounds, OOD collision bounds, list-size assumptions, and query counts across all 6 binary-field
@@ -17,10 +17,10 @@ use serde::Serialize;
 #[derive(Parser, Debug)]
 #[command(
     name = "dump_security_audit",
-    about = "Export §7.1 per-scale concrete security & parameter audit (JSON + Markdown)"
+    about = "Export per-scale concrete security & parameter audit (JSON + Markdown)"
 )]
 struct Args {
-    /// Comma-separated log2(N) polynomial sizes (default: 17..=30 covering Table 4 & Figure 2).
+    /// Comma-separated log2(N) polynomial sizes (default: 17..=30).
     #[arg(long, default_value = "17,18,19,20,21,22,23,24,25,26,27,28,29,30")]
     n_logs: String,
 
@@ -73,7 +73,7 @@ fn parse_schedules(s: &str) -> Vec<(&'static str, InnerSchedulePreset)> {
         .map(|x| match x.trim().to_ascii_lowercase().as_str() {
             "balanced" => ("balanced", InnerSchedulePreset::Balanced),
             "fast" => ("fast", InnerSchedulePreset::Fast),
-            "thm53" => ("thm53", InnerSchedulePreset::Thm53),
+            "asymptotic" => ("asymptotic", InnerSchedulePreset::Asymptotic),
             "fixed-rate8" => ("fixed-rate8", InnerSchedulePreset::FixedRate8),
             other => panic!("unknown schedule '{other}'"),
         })
@@ -121,7 +121,7 @@ fn main() {
 
     let mut md = String::new();
     md.push_str(&format!(
-        "# Section 7.1 Concrete Security & Parameter Audit (lambda = {}b pure RBR, 0-bit PoW)\n\n",
+        "# Concrete Security & Parameter Audit (lambda = {}b pure RBR, 0-bit PoW)\n\n",
         args.security_bits
     ));
     md.push_str("| Hash | Schedule | Scheme | log2(N) | Status | Rate | h x k -> n | PoW | RBR (bits) | Setup fail | OOD (bits) | List L_max | Queries | Notes |\n");

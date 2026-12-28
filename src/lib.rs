@@ -1,6 +1,6 @@
 //! Castor: a multilinear polynomial commitment scheme built from systematic binary
-//! quasi-abelian (QA) codes (Algorithm 1) and a multi-stage rate-reducing interleaved
-//! additive Reed–Solomon IOPP (Protocols 1–3).
+//! quasi-abelian (QA) codes and a multi-stage rate-reducing interleaved
+//! additive Reed–Solomon IOPP.
 //!
 //! Start at [`CastorConfig::derive`] with a [`Params`] request, then call
 //! [`CastorConfig::setup`], [`CastorPcs::commit`], [`CastorPcs::eval`], and
@@ -50,7 +50,7 @@
 //! # Where things live
 //!
 //! ```text
-//! castor/                  the main PCS protocol (Protocols 1 & 3)
+//! castor/                  the main PCS (single and batch evaluation)
 //!   params/                Params -> CastorConfig, geometry, RBR security budgets
 //!     mod.rs               Params, CastorConfig::derive, PcsParams, CastorError
 //!     security.rs          ProximityBudget, CastorSecurityBudget, Johnson/RBR bounds
@@ -59,17 +59,17 @@
 //!   prover.rs              CastorPcs::setup, commit, eval, batch_eval_{independent,joint}
 //!   verifier.rs            CastorVerifier::verify, verify_batch_{independent,joint}
 //! protocols/               reusable interactive sub-protocols
-//!   rs_beep/               Protocol 2 rate-reducing interleaved additive RS IOPP
+//!   rs_beep/               rate-reducing interleaved additive RS IOPP
 //!     params.rs            InnerSchedulePreset, RsBeepSchedule, stage RBR budgets
 //!     proof.rs             BeepFoldStep, RsBeepStageProof, RsBeepProof
 //!     prover.rs            InterleavedRsTable, RsBeepBackend
 //!     verifier.rs          RsBeepVerifier (O(q_S * K_S) direct terminal evaluation)
-//!   sumcheck.rs            cubic spectral sumcheck (Protocol 1 Step 5)
+//!   sumcheck.rs            cubic spectral sumcheck
 //!   ring_switch.rs         standalone Ring-Switching reduction for GF(2) witnesses
 //!   merkle.rs              domain-separated Merkle trees and shared multiproofs
 //! algebra/                 field arithmetic, codes, NTT, and multilinear operations
 //!   fields/                BinaryField trait and Poly128 (GF(2^128) + AVX-512)
-//!   qa/                    Algorithm 1 pure-XOR FFT/IFFT and L2-tiled QA encoder
+//!   qa/                    pure-XOR binary QA FFT/IFFT and L2-tiled QA encoder
 //!   ntt.rs                 Cantor-basis additive LCH NTT and exact transpose
 //!   multilinear.rs         equality tables, MLE evaluation, virtual row folding
 //!   tensor_kernel.rs       tensor kernels and top-down selector table builder

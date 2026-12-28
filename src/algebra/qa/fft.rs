@@ -1,4 +1,4 @@
-//! Pure-XOR cache-blocked column kernels and Algorithm 1 multivariate FFT / IFFT (§4.2).
+//! Pure-XOR cache-blocked column kernels and multivariate binary QA FFT / IFFT.
 
 #[cfg(all(
     target_arch = "x86_64",
@@ -18,11 +18,11 @@ use super::rayon_threads;
 use crate::algebra::fields::{BinaryField, Poly128};
 
 // ============================================================================
-// Pure-XOR Cache-Blocked Column Kernels for Algorithm 1
+// Pure-XOR Cache-Blocked Column Kernels for Binary QA FFT
 // ============================================================================
 
 /// Zero-cost SIMD/scalar XOR word abstraction (`__m512i`, `u128`, `u8`) so the
-/// Algorithm 1 pure-XOR butterfly kernels are written once and compile to `vpxorq`.
+/// pure-XOR butterfly kernels are written once and compile to `vpxorq`.
 trait XorWord: Copy {
     const BYTES: usize;
     unsafe fn load(ptr: *const u8) -> Self;
@@ -339,10 +339,10 @@ pub(super) unsafe fn run_layer_range<const FWD: bool>(
     }
 }
 
-/// Run Algorithm 1 forward pure-XOR inner layers `start_eta ..= end_eta` in place on
+/// Run forward pure-XOR inner layers `start_eta ..= end_eta` in place on
 /// `n_cols` columns, each `col_bytes` bytes wide. Performs **zero** `mul_omega`, using simple
 /// single-level cache blocking (`<= 256 KiB`) for inner layers.
-pub(crate) fn alg1_fwd_inner_bytes(
+pub(crate) fn qa_fwd_inner_bytes(
     buf: &mut [u8],
     n_cols: usize,
     col_bytes: usize,
@@ -382,10 +382,10 @@ pub(crate) fn alg1_fwd_inner_bytes(
     }
 }
 
-/// Run Algorithm 1 inverse pure-XOR inner layers `start_eta` down to `end_eta` in place on
+/// Run inverse pure-XOR inner layers `start_eta` down to `end_eta` in place on
 /// `n_cols` columns, each `col_bytes` bytes wide. Performs **zero** `mul_omega`, using simple
 /// single-level cache blocking (`<= 256 KiB`) for inner layers.
-pub(crate) fn alg1_inv_inner_bytes(
+pub(crate) fn qa_inv_inner_bytes(
     buf: &mut [u8],
     n_cols: usize,
     col_bytes: usize,
@@ -425,9 +425,9 @@ pub(crate) fn alg1_inv_inner_bytes(
     }
 }
 
-/// Algorithm 1 forward top layer on `n_cols` columns of `width` `Poly128` elements:
+/// Forward top `F_4` layer on `n_cols` columns of `width` `Poly128` elements:
 /// `(a, b) -> (a + ω·b, rev(a + ω^2·b))`. Performs exactly `(n_cols / 2) * width` `mul_omega`.
-pub(crate) fn alg1_fwd_top(values: &mut [Poly128], width: usize) {
+pub(crate) fn qa_fwd_top(values: &mut [Poly128], width: usize) {
     let n_cols = values.len() / width;
     debug_assert!(n_cols.is_power_of_two() && n_cols >= 2);
     let half = n_cols >> 1;
@@ -539,9 +539,9 @@ pub(crate) fn alg1_fwd_top(values: &mut [Poly128], width: usize) {
     }
 }
 
-/// Algorithm 1 inverse top layer on `n_cols` columns of `width` `Poly128` elements:
+/// Inverse top `F_4` layer on `n_cols` columns of `width` `Poly128` elements:
 /// `(v0, v1) -> (v0 + ω·(v0 + rev(v1)), v0 + rev(v1))`. Performs exactly `(n_cols / 2) * width` `mul_omega`.
-pub(crate) fn alg1_inv_top(values: &mut [Poly128], width: usize) {
+pub(crate) fn qa_inv_top(values: &mut [Poly128], width: usize) {
     let n_cols = values.len() / width;
     debug_assert!(n_cols.is_power_of_two() && n_cols >= 2);
     let half = n_cols >> 1;
@@ -659,14 +659,14 @@ pub(crate) fn alg1_inv_top(values: &mut [Poly128], width: usize) {
     }
 }
 
-/// Fast vectorized & parallel 1D (`width == 1`) Algorithm 1 forward transform on `Poly128` (`n >= 16`).
+/// Fast vectorized & parallel 1D (`width == 1`) QA forward transform on `Poly128` (`n >= 16`).
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-unsafe fn alg1_fwd_width1_poly128(values: &mut [Poly128]) {
+unsafe fn qa_fwd_width1_poly128(values: &mut [Poly128]) {
     use core::arch::x86_64::*;
 
     use crate::algebra::fields::poly128::avx512::{
@@ -764,7 +764,7 @@ unsafe fn alg1_fwd_width1_poly128(values: &mut [Poly128]) {
     let tile_len = 1usize << tile_log;
     let run_tile = |tile: &mut [Poly128]| {
         let small_end = tile_log.min(4);
-        alg1_fwd_inner_bytes(Poly128::as_bytes_mut(tile), tile_len, 16, 2, small_end);
+        qa_fwd_inner_bytes(Poly128::as_bytes_mut(tile), tile_len, 16, 2, small_end);
         let tbase = tile.as_mut_ptr();
         for eta in 5..=tile_log {
             let blk_len = 1usize << eta;
@@ -849,14 +849,14 @@ unsafe fn alg1_fwd_width1_poly128(values: &mut [Poly128]) {
     }
 }
 
-/// Fast vectorized & parallel 1D (`width == 1`) Algorithm 1 inverse transform on `Poly128` (`n >= 16`).
+/// Fast vectorized & parallel 1D (`width == 1`) QA inverse transform on `Poly128` (`n >= 16`).
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-unsafe fn alg1_inv_width1_poly128(values: &mut [Poly128]) {
+unsafe fn qa_inv_width1_poly128(values: &mut [Poly128]) {
     use core::arch::x86_64::*;
 
     use crate::algebra::fields::poly128::avx512::{
@@ -1026,7 +1026,7 @@ unsafe fn alg1_inv_width1_poly128(values: &mut [Poly128]) {
             }
         }
         let small_end = tile_log.min(4);
-        alg1_inv_inner_bytes(Poly128::as_bytes_mut(tile), tile_len, 16, small_end, 2);
+        qa_inv_inner_bytes(Poly128::as_bytes_mut(tile), tile_len, 16, small_end, 2);
     };
     if n >= 65536 {
         values.par_chunks_exact_mut(tile_len).for_each(run_tile);
@@ -1035,7 +1035,7 @@ unsafe fn alg1_inv_width1_poly128(values: &mut [Poly128]) {
     }
 }
 
-/// In-place Algorithm 1 forward multivariate FFT `F = F_2^{\otimes \mu_2}` over
+/// In-place forward multivariate QA FFT `F = F_2^{\otimes \mu_2}` over
 /// `values.len() / width` columns of `width` `Poly128` elements.
 ///
 /// Uses `k log k` field additions and exactly `k / 2` `F × F_4` multiplications per row.
@@ -1055,14 +1055,14 @@ pub fn forward_transform(values: &mut [Poly128], width: usize) {
     ))]
     if width == 1 && n_cols >= 16 {
         unsafe {
-            alg1_fwd_width1_poly128(values);
+            qa_fwd_width1_poly128(values);
         }
         return;
     }
 
     let log_n = n_cols.ilog2() as usize;
     if log_n >= 2 {
-        alg1_fwd_inner_bytes(
+        qa_fwd_inner_bytes(
             Poly128::as_bytes_mut(values),
             n_cols,
             width * Poly128::NUM_BYTES,
@@ -1070,10 +1070,10 @@ pub fn forward_transform(values: &mut [Poly128], width: usize) {
             log_n,
         );
     }
-    alg1_fwd_top(values, width);
+    qa_fwd_top(values, width);
 }
 
-/// In-place Algorithm 1 inverse multivariate IFFT `F^{-1} = (F_2^{-1})^{\otimes \mu_2}` over
+/// In-place inverse multivariate QA IFFT `F^{-1} = (F_2^{-1})^{\otimes \mu_2}` over
 /// `values.len() / width` columns of `width` `Poly128` elements.
 ///
 /// Uses `k log k` field additions and exactly `k / 2` `F × F_4` multiplications per row.
@@ -1093,15 +1093,15 @@ pub fn inverse_transform(values: &mut [Poly128], width: usize) {
     ))]
     if width == 1 && n_cols >= 16 {
         unsafe {
-            alg1_inv_width1_poly128(values);
+            qa_inv_width1_poly128(values);
         }
         return;
     }
 
     let log_n = n_cols.ilog2() as usize;
-    alg1_inv_top(values, width);
+    qa_inv_top(values, width);
     if log_n >= 2 {
-        alg1_inv_inner_bytes(
+        qa_inv_inner_bytes(
             Poly128::as_bytes_mut(values),
             n_cols,
             width * Poly128::NUM_BYTES,
@@ -1111,7 +1111,7 @@ pub fn inverse_transform(values: &mut [Poly128], width: usize) {
     }
 }
 
-/// In-place transpose inverse transform `(F^{-1})^T w = rev(FFT(rev(w)))` (§4.2).
+/// In-place transpose inverse transform `(F^{-1})^T w = rev(FFT(rev(w)))`.
 pub fn transpose_inverse_transform(values: &mut [Poly128]) {
     if values.len() <= 1 {
         return;

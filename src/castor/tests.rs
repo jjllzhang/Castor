@@ -44,11 +44,11 @@ fn direct_mle(table: &[F], pt: &[F]) -> F {
 }
 
 #[test]
-fn protocol1_roundtrip_open_and_sizes_blake3_and_sha256() {
+fn single_eval_roundtrip_open_and_sizes_blake3_and_sha256() {
     for (ell, log_rows, inv_rate, preset) in [
         (10, 3, 2, InnerSchedulePreset::Balanced),
         (11, 3, 4, InnerSchedulePreset::Fast),
-        (12, 4, 2, InnerSchedulePreset::Thm53),
+        (12, 4, 2, InnerSchedulePreset::Asymptotic),
         (8, 0, 2, InnerSchedulePreset::Balanced), // edge case log_rows == 0 (a == 0)
     ] {
         let (pcs_b3, outer) = make_pcs::<Blake3Hash>(ell, log_rows, inv_rate, preset, 1001);
@@ -82,15 +82,15 @@ fn protocol1_roundtrip_open_and_sizes_blake3_and_sha256() {
             );
         }
 
-        let mut pt = Transcript::<Blake3Hash>::new(b"p1/test");
+        let mut pt = Transcript::<Blake3Hash>::new(b"single/test");
         let (y, proof, _) = pcs_b3.eval(&data, &point, &mut pt).unwrap();
         assert_eq!(y, expected_y);
         assert_eq!(proof.to_bytes().len(), proof.size().total_bytes());
 
-        let mut vt = Transcript::<Blake3Hash>::new(b"p1/test");
+        let mut vt = Transcript::<Blake3Hash>::new(b"single/test");
         pcs_b3.verify(&cm, &point, y, &proof, &mut vt).unwrap();
 
-        let mut vt_bad = Transcript::<Blake3Hash>::new(b"p1/test");
+        let mut vt_bad = Transcript::<Blake3Hash>::new(b"single/test");
         assert!(
             pcs_b3
                 .verify(&cm, &point, y + F::ONE, &proof, &mut vt_bad)
@@ -100,10 +100,10 @@ fn protocol1_roundtrip_open_and_sizes_blake3_and_sha256() {
         // Also verify SHA-256 instantiation!
         let (pcs_sha, _) = make_pcs::<Sha256Hash>(ell, log_rows, inv_rate, preset, 3003);
         let (cm_s, data_s) = pcs_sha.commit(witness).unwrap();
-        let mut pt_s = Transcript::<Sha256Hash>::new(b"p1/sha");
+        let mut pt_s = Transcript::<Sha256Hash>::new(b"single/sha");
         let (y_s, proof_s, _) = pcs_sha.eval(&data_s, &point, &mut pt_s).unwrap();
         assert_eq!(y_s, expected_y);
-        let mut vt_s = Transcript::<Sha256Hash>::new(b"p1/sha");
+        let mut vt_s = Transcript::<Sha256Hash>::new(b"single/sha");
         pcs_sha
             .verify(&cm_s, &point, y_s, &proof_s, &mut vt_s)
             .unwrap();
@@ -111,7 +111,7 @@ fn protocol1_roundtrip_open_and_sizes_blake3_and_sha256() {
 }
 
 #[test]
-fn protocol3_batch_eval_independent_and_joint_roundtrip() {
+fn batch_eval_independent_and_joint_roundtrip() {
     let ell = 10;
     let log_rows = 3;
     let (pcs, outer) = make_pcs::<Blake3Hash>(ell, log_rows, 2, InnerSchedulePreset::Balanced, 777);
@@ -147,7 +147,7 @@ fn protocol3_batch_eval_independent_and_joint_roundtrip() {
     let data_refs: Vec<&CommitmentData<Blake3Hash>> = table_data.iter().collect();
     let cm_refs: Vec<&CastorCommitment> = cms.iter().collect();
 
-    let mut pt = Transcript::<Blake3Hash>::new(b"p3/indep");
+    let mut pt = Transcript::<Blake3Hash>::new(b"batch/indep");
     let (proof_indep, _) = pcs
         .batch_eval_independent(&data_refs, &claims, &mut pt)
         .unwrap();
@@ -156,7 +156,7 @@ fn protocol3_batch_eval_independent_and_joint_roundtrip() {
         proof_indep.size().total_bytes()
     );
 
-    let mut vt = Transcript::<Blake3Hash>::new(b"p3/indep");
+    let mut vt = Transcript::<Blake3Hash>::new(b"batch/indep");
     pcs.verify_batch_independent(&cm_refs, &claims, &proof_indep, &mut vt)
         .unwrap();
 
@@ -169,7 +169,7 @@ fn protocol3_batch_eval_independent_and_joint_roundtrip() {
             .unwrap();
     }
 
-    let mut pt_j = Transcript::<Blake3Hash>::new(b"p3/joint");
+    let mut pt_j = Transcript::<Blake3Hash>::new(b"batch/joint");
     let (proof_joint, _) = pcs.batch_eval_joint(&jdata, &claims, &mut pt_j).unwrap();
     assert_eq!(
         proof_joint.to_bytes().len(),
@@ -183,14 +183,14 @@ fn protocol3_batch_eval_independent_and_joint_roundtrip() {
         proof_indep.size().main_multiproof
     );
 
-    let mut vt_j = Transcript::<Blake3Hash>::new(b"p3/joint");
+    let mut vt_j = Transcript::<Blake3Hash>::new(b"batch/joint");
     pcs.verify_batch_joint(&jcm, &claims, &proof_joint, &mut vt_j)
         .unwrap();
 
     // Tampering any claim value must reject!
     let mut bad_claims = claims.clone();
     bad_claims[3].value += F::ONE;
-    let mut vt_bad = Transcript::<Blake3Hash>::new(b"p3/joint");
+    let mut vt_bad = Transcript::<Blake3Hash>::new(b"batch/joint");
     assert!(
         pcs.verify_batch_joint(&jcm, &bad_claims, &proof_joint, &mut vt_bad)
             .is_err()

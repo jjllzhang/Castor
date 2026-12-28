@@ -1,4 +1,4 @@
-//! Per-stage schedule presets, geometry validation, and pure RBR security budgets (Theorem 5.3).
+//! Per-stage schedule presets, geometry validation, and pure RBR security budgets for RS-BEEP.
 
 use crate::{
     CastorError, ChallengeField as F,
@@ -9,16 +9,16 @@ use crate::{
     hash::{Digest, HashSpec, StreamingHasher},
 };
 
-/// Built-in inner rate-reducing schedule presets (§5.3 & plan §5).
+/// Built-in inner rate-reducing schedule presets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InnerSchedulePreset {
-    /// Tier E (`balanced`): `kappa = [3, 4, 4, ...]`, `r = [3, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+    /// Balanced (`balanced`): `kappa = [3, 4, 4, ...]`, `r = [3, 4, 6, 8, 10, ...]`, `K_S <= 64`.
     Balanced,
-    /// Tier C (`fast`): `kappa = [3, 4, 4, ...]`, `r = [2, 4, 6, 8, 10, ...]`, `K_S <= 64`.
+    /// Fast prover (`fast`): `kappa = [3, 4, 4, ...]`, `r = [2, 4, 6, 8, 10, ...]`, `K_S <= 64`.
     Fast,
-    /// Theorem 5.3 asymptotic reference: `kappa = ceil(log2 ell)`, `r_1 = 2`, `Delta r = ceil(kappa/2)`.
-    Thm53,
-    /// Constant rate `1/8` (`kappa = 3, r = 3, K_S <= 128`) for ablation against rate reduction.
+    /// Asymptotic logarithmic schedule: `kappa = ceil(log2 ell)`, `r_1 = 2`, `Delta r = ceil(kappa/2)`.
+    Asymptotic,
+    /// Constant rate `1/8` (`kappa = 3, r = 3, K_S <= 128`) for comparison against rate reduction.
     FixedRate8,
 }
 
@@ -27,13 +27,13 @@ impl InnerSchedulePreset {
         match self {
             Self::Balanced => "balanced",
             Self::Fast => "fast",
-            Self::Thm53 => "thm53",
+            Self::Asymptotic => "asymptotic",
             Self::FixedRate8 => "fixed-rate8",
         }
     }
 }
 
-/// Configuration for a single stage `i` of Protocol 2.
+/// Configuration for a single stage `i` of RS-BEEP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RsBeepStageConfig {
     /// Log interleaving factor `kappa_i >= 1` (`h_i = 2^{kappa_i}`).
@@ -46,7 +46,7 @@ pub struct RsBeepStageConfig {
     pub radius: Option<usize>,
 }
 
-/// Complete multi-stage rate-reducing schedule for Protocol 2.
+/// Complete multi-stage rate-reducing schedule for RS-BEEP.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RsBeepSchedule {
     pub stages: Vec<RsBeepStageConfig>,
@@ -72,7 +72,7 @@ pub(crate) struct RsBeepStageSpec {
     pub(crate) queries: usize,
 }
 
-/// Per-stage pure RBR security breakdown for Protocol 2 (Theorem 5.3 eqs. 5.8–5.9).
+/// Per-stage pure RBR security breakdown for RS-BEEP.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RsBeepStageBudget {
     pub stage_index: usize,
@@ -92,7 +92,7 @@ pub struct RsBeepStageBudget {
     pub stage_rbr_bits: f64,
 }
 
-/// Aggregate pure RBR security budget across all stages of Protocol 2.
+/// Aggregate pure RBR security budget across all stages of RS-BEEP.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RsBeepBudget {
     pub stages: Vec<RsBeepStageBudget>,
@@ -102,7 +102,7 @@ pub struct RsBeepBudget {
 
 impl RsBeepSchedule {
     /// Derive a concrete pure-RBR multi-stage schedule for `(ell, log_cols, log_inv_rate)`
-    /// from one of the built-in presets (`Balanced`, `Fast`, `Thm53`, `FixedRate8`).
+    /// from one of the built-in presets (`Balanced`, `Fast`, `Asymptotic`, `FixedRate8`).
     pub fn from_preset(
         preset: InnerSchedulePreset,
         ell: usize,
@@ -132,7 +132,7 @@ impl RsBeepSchedule {
                 vec![2, 4, 6, 8, 10, 12, 14, 16],
                 6,
             ),
-            InnerSchedulePreset::Thm53 => {
+            InnerSchedulePreset::Asymptotic => {
                 let kappa = (ell.max(4) as f64).log2().ceil() as usize;
                 let kappa = kappa.max(2);
                 let dr = kappa.div_ceil(2);
@@ -303,7 +303,7 @@ impl RsBeepSchedule {
         Ok(plan)
     }
 
-    /// Compute the exact pure RBR security budget across every stage of Protocol 2 (Theorem 5.3).
+    /// Compute the exact pure RBR security budget across every stage of RS-BEEP.
     pub fn budget(
         &self,
         log_cols: usize,

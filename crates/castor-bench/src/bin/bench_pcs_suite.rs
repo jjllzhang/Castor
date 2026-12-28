@@ -1,5 +1,5 @@
-//! Figure 2 benchmark binary: dense `GF(2^128)` multilinear PCS scale-up (`N = 2^20..2^30`),
-//! Castor internal breakdown, and `1..32` thread parallel scaling.
+//! Dense `GF(2^128)` multilinear PCS scale-up (`N = 2^20..2^30`), Castor internal breakdown,
+//! and `1..32` thread parallel scaling benchmark.
 //!
 //! Spawns isolated `--worker` subprocesses so Linux `wait4` reports exact Peak RSS (`ru_maxrss`)
 //! per `(scheme, log_n, threads)` point and captures OOM / `N/A` boundaries cleanly.
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Parser, Debug)]
 #[command(
     name = "bench_pcs_suite",
-    about = "Figure 2: Binary-field dense multilinear PCS benchmark suite"
+    about = "Binary-field dense multilinear PCS benchmark suite"
 )]
 struct Args {
     /// Comma-separated log2(N) polynomial sizes (default: 20,22,24,26,28,30).
@@ -31,7 +31,7 @@ struct Args {
     #[arg(long, default_value = "all")]
     schemes: String,
 
-    /// Comma-separated thread counts (e.g. '32' for Fig 2a-e, or '1,2,4,8,16,32' for Fig 2f).
+    /// Comma-separated thread counts (e.g. '32' for scale-up, or '1,2,4,8,16,32' for thread scaling).
     #[arg(long, default_value = "32")]
     threads: String,
 
@@ -360,7 +360,7 @@ fn main() {
     }
 
     println!(
-        "\n### Figure 2 Summary (median over iters={}, hash={}, lambda={}b pure RBR, 0-bit PoW)\n",
+        "\n### Dense Multilinear PCS Summary (median over iters={}, hash={}, lambda={}b pure RBR, 0-bit PoW)\n",
         args.iters,
         args.hash.as_str(),
         args.security_bits

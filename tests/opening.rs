@@ -78,5 +78,5 @@ fn assert_deterministic_and_multi_opening<H: HashSpec>(schedule: InnerSchedulePr
 fn deterministic_multi_opening_across_hashes_and_presets() {
     assert_deterministic_and_multi_opening::<Blake3Hash>(InnerSchedulePreset::Balanced);
     assert_deterministic_and_multi_opening::<Blake3Hash>(InnerSchedulePreset::Fast);
-    assert_deterministic_and_multi_opening::<Sha256Hash>(InnerSchedulePreset::Thm53);
+    assert_deterministic_and_multi_opening::<Sha256Hash>(InnerSchedulePreset::Asymptotic);
 }

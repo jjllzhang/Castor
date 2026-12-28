@@ -1,7 +1,7 @@
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::{
-    fft::{alg1_fwd_inner_bytes, alg1_inv_inner_bytes, run_layer_range},
+    fft::{qa_fwd_inner_bytes, qa_inv_inner_bytes, run_layer_range},
     *,
 };
 use crate::{
@@ -43,7 +43,7 @@ fn naive_tensor_transform<const FORWARD: bool>(values: &mut [Poly128], width: us
 }
 
 #[test]
-fn alg1_matches_tensor_definition_across_sizes_and_widths() {
+fn qa_fft_matches_tensor_definition_across_sizes_and_widths() {
     let mut rng = StdRng::seed_from_u64(0xA161_0001);
     for &(n, w) in &[
         (2, 1),
@@ -85,7 +85,7 @@ fn alg1_matches_tensor_definition_across_sizes_and_widths() {
 }
 
 #[test]
-fn alg1_cache_blocked_inner_matches_direct_across_eta_and_widths() {
+fn qa_cache_blocked_inner_matches_direct_across_eta_and_widths() {
     use rand::Rng;
     let mut rng = StdRng::seed_from_u64(0xA161_F05E);
     for &col_bytes in &[1usize, 15, 16, 48, 64, 80, 128, 512] {
@@ -98,7 +98,7 @@ fn alg1_cache_blocked_inner_matches_direct_across_eta_and_widths() {
 
                 let mut got_fwd = input.clone();
                 let mut ref_fwd = input.clone();
-                alg1_fwd_inner_bytes(&mut got_fwd, n_cols, col_bytes, start_eta, end_eta);
+                qa_fwd_inner_bytes(&mut got_fwd, n_cols, col_bytes, start_eta, end_eta);
                 unsafe {
                     run_layer_range::<true>(
                         ref_fwd.as_mut_ptr(),
@@ -115,7 +115,7 @@ fn alg1_cache_blocked_inner_matches_direct_across_eta_and_widths() {
 
                 let mut got_inv = got_fwd.clone();
                 let mut ref_inv = got_fwd.clone();
-                alg1_inv_inner_bytes(&mut got_inv, n_cols, col_bytes, end_eta, start_eta);
+                qa_inv_inner_bytes(&mut got_inv, n_cols, col_bytes, end_eta, start_eta);
                 unsafe {
                     run_layer_range::<false>(
                         ref_inv.as_mut_ptr(),
@@ -139,7 +139,7 @@ fn alg1_cache_blocked_inner_matches_direct_across_eta_and_widths() {
 }
 
 #[test]
-fn alg1_tiled_pure_and_fused_merkle_match_row_encode() {
+fn qa_tiled_pure_and_fused_merkle_match_row_encode() {
     let mut rng = StdRng::seed_from_u64(0xA161_0002);
     for &(log_cols, log_inv_rate, rows, forced) in &[
         (6usize, 1usize, 8usize, None),

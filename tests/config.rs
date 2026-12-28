@@ -5,7 +5,7 @@ fn derive_valid_configs_across_presets_rates_and_sizes() {
     for schedule in [
         InnerSchedulePreset::Balanced,
         InnerSchedulePreset::Fast,
-        InnerSchedulePreset::Thm53,
+        InnerSchedulePreset::Asymptotic,
         InnerSchedulePreset::FixedRate8,
     ] {
         for num_variables in [12usize, 16, 20, 24, 28, 30] {

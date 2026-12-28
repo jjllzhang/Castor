@@ -39,7 +39,7 @@ enum HashChoice {
 enum ScheduleChoice {
     Balanced,
     Fast,
-    Thm53,
+    Asymptotic,
     FixedRate8,
 }
 
@@ -48,7 +48,7 @@ impl From<ScheduleChoice> for InnerSchedulePreset {
         match s {
             ScheduleChoice::Balanced => Self::Balanced,
             ScheduleChoice::Fast => Self::Fast,
-            ScheduleChoice::Thm53 => Self::Thm53,
+            ScheduleChoice::Asymptotic => Self::Asymptotic,
             ScheduleChoice::FixedRate8 => Self::FixedRate8,
         }
     }
@@ -72,7 +72,7 @@ struct Args {
     /// 256-bit hash primitive (`blake3` default, `sha256` optional).
     #[arg(long, value_enum, default_value = "blake3")]
     hash: HashChoice,
-    /// Inner Protocol 2 rate-reducing schedule preset.
+    /// Inner RS-BEEP rate-reducing schedule preset.
     #[arg(long, value_enum, default_value = "balanced")]
     schedule: ScheduleChoice,
     /// Optional explicit outer relative distance; auto-derived when omitted.

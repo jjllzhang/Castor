@@ -1,4 +1,4 @@
-//! Standalone Ring-Switching reduction for narrow binary-field witnesses (Remark 5.5, Appendix B.3, §7.3).
+//! Standalone Ring-Switching reduction for narrow binary-field witnesses.
 //!
 //! Supports `K = F_2`, `tau = 7`, `D = 128` `BatchMajor` packing and `p >= 1` prefix-weighted
 //! evaluation claims.
@@ -9,7 +9,7 @@
 //!   `bit a of g[w] == f[w * 128 + a]` for `w in 0..2^m`, `a in 0..128`.
 //!
 //! Communication overhead beyond one underlying dense PCS `Eval` at `(r, s')`:
-//! - Strictly `p * (128 - 1) + 2 * m + 1` elements of `Poly128` (Remark 5.5).
+//! - Strictly `p * (128 - 1) + 2 * m + 1` elements of `Poly128`.
 //! - Prover extra time: `O(p * N_0)` (Method-of-Four-Russians bit-slice fold + byte-LUT `A(w)`
 //!   + AVX-512 quadratic sumcheck).
 //! - Verifier extra time: `O(p * (m + 1))` via `F_{2^128} ⊗_{F_2} F_{2^128}` tensor algebra.
@@ -96,7 +96,7 @@ pub struct PrefixWeightedClaim {
 }
 
 impl PrefixWeightedClaim {
-    /// Build a standard multilinear evaluation claim `f~(point) == value` (`p = 1` case of Remark 5.5).
+    /// Build a standard multilinear evaluation claim `f~(point) == value` (`p = 1` case).
     ///
     /// `point[0..7]` are the low 7 (packed) variables, `point[7..]` are the `m` suffix variables.
     pub fn from_mle_point(point: &[F], value: F) -> Result<Self, CastorError> {
@@ -140,7 +140,7 @@ impl PrefixWeightedClaim {
 }
 
 /// Ring-switching reduction proof reducing `p >= 1` prefix-weighted Boolean claims into a single
-/// dense `Poly128` multilinear evaluation claim `g~(r) == packed_eval` (Remark 5.5).
+/// dense `Poly128` multilinear evaluation claim `g~(r) == packed_eval`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RingSwitchProof {
     /// For each claim `iota in 0..p`, the `127` partial evaluations `s^{(iota)}_a` omitting the
@@ -178,7 +178,7 @@ pub struct ReducedDenseClaim {
     pub value: F,
 }
 
-/// Bind the Ring-Switching header into the chained Fiat-Shamir transcript (Appendix B.3).
+/// Bind the Ring-Switching header into the chained Fiat-Shamir transcript.
 fn bind_ring_switch_header<H: HashSpec>(
     transcript: &mut Transcript<H>,
     param_id: &Digest,
@@ -199,12 +199,12 @@ fn bind_ring_switch_header<H: HashSpec>(
     }
 }
 
-/// Execute the Remark 5.5 Ring-Switching prover over `packed_witness` (`N_0 = 2^m` elements of
+/// Execute the standalone Ring-Switching prover over `packed_witness` (`N_0 = 2^m` elements of
 /// `Poly128`) for `p >= 1` prefix-weighted claims.
 ///
 /// Leaves `transcript` with an empty pending buffer right after the `m`-th sumcheck challenge
 /// `r_m`, ready to hand off its final chained digest together with `(reduced.point, reduced.value)`
-/// to the underlying dense PCS `Eval` (Appendix B.3).
+/// to the underlying dense PCS `Eval`.
 pub fn ring_switch_prove<H: HashSpec>(
     packed_witness: &[F],
     param_id: &Digest,
@@ -312,7 +312,7 @@ pub fn ring_switch_prove<H: HashSpec>(
     ))
 }
 
-/// Execute the Remark 5.5 Ring-Switching verifier in `O(p * (m + 1))` time using `F ⊗_{F_2} F`.
+/// Execute the standalone Ring-Switching verifier in `O(p * (m + 1))` time using `F ⊗_{F_2} F`.
 ///
 /// On success, returns the reduced dense PCS claim `(r, s')` and leaves `transcript` synchronized
 /// with the prover for the subsequent dense PCS `verify` call.

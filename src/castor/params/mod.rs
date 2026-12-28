@@ -1,4 +1,4 @@
-//! Parameter selection, geometry validation, and pure round-by-round (RBR) security budgets (§4–§5).
+//! Parameter selection, geometry validation, and pure round-by-round (RBR) security budgets.
 //!
 //! Start at [`CastorConfig::derive`] with a high-level [`Params`] request for validated outer QA
 //! and inner RS-BEEP parameters, or construct [`PcsParams`] and [`ProximityBudget`] directly for
@@ -55,7 +55,7 @@ pub struct Params {
     pub inv_rate: usize,
     /// Target pure round-by-round (RBR) security level in bits (0-bit PoW).
     pub security_bits: usize,
-    /// Inner Protocol 2 rate-reducing schedule preset.
+    /// Inner RS-BEEP rate-reducing schedule preset.
     pub schedule: InnerSchedulePreset,
     /// Outer strict-Johnson radius selection strategy.
     pub radius_mode: JohnsonRadiusMode,
@@ -93,7 +93,7 @@ pub struct CastorConfig {
 }
 
 impl CastorConfig {
-    /// Derive outer QA geometry, inner Protocol 2 schedule, and verify that setup, commit OOD,
+    /// Derive outer QA geometry, inner RS-BEEP schedule, and verify that setup, commit OOD,
     /// and all round-by-round soundness bounds meet `request.security_bits`.
     pub fn derive(request: Params) -> Result<Self, CastorError> {
         use CastorError::InvalidParameters;

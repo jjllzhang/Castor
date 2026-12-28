@@ -1,5 +1,5 @@
 //! Domain-separated Merkle trees generic over `HashSpec` (`BLAKE3` default, `SHA-256` optional)
-//! with L1-resident subtree construction and shared multiproofs (§5.3).
+//! with L1-resident subtree construction and shared multiproofs.
 //!
 //! Every leaf and internal node hash binds:
 //! - node kind (leaf vs internal),

@@ -40,7 +40,7 @@ impl HashChoice {
 pub enum ScheduleArg {
     Balanced,
     Fast,
-    Thm53,
+    Asymptotic,
     FixedRate8,
 }
 
@@ -49,7 +49,7 @@ impl ScheduleArg {
         match self {
             Self::Balanced => "balanced",
             Self::Fast => "fast",
-            Self::Thm53 => "thm53",
+            Self::Asymptotic => "asymptotic",
             Self::FixedRate8 => "fixed-rate8",
         }
     }
@@ -60,7 +60,7 @@ impl From<ScheduleArg> for InnerSchedulePreset {
         match value {
             ScheduleArg::Balanced => InnerSchedulePreset::Balanced,
             ScheduleArg::Fast => InnerSchedulePreset::Fast,
-            ScheduleArg::Thm53 => InnerSchedulePreset::Thm53,
+            ScheduleArg::Asymptotic => InnerSchedulePreset::Asymptotic,
             ScheduleArg::FixedRate8 => InnerSchedulePreset::FixedRate8,
         }
     }
@@ -329,9 +329,12 @@ mod tests {
         assert_eq!(median_pair_indices(&[40.0, 10.0, 14.0, 12.0]), (3, 2));
         assert_eq!(median_f64(&[40.0, 10.0, 14.0, 12.0]), 13.0);
         assert_eq!(
-            sibling_csv_path("out/fig2.csv", "runs"),
-            "out/fig2_runs.csv"
+            sibling_csv_path("out/pcs_scale.csv", "runs"),
+            "out/pcs_scale_runs.csv"
         );
-        assert_eq!(sibling_csv_path("out/fig2", "runs"), "out/fig2_runs.csv");
+        assert_eq!(
+            sibling_csv_path("out/pcs_scale", "runs"),
+            "out/pcs_scale_runs.csv"
+        );
     }
 }
