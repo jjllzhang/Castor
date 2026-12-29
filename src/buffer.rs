@@ -10,7 +10,10 @@ use core::{
 
 const HUGEPAGE_THRESHOLD: usize = 16 * 1024 * 1024; // 16 MiB (8 x 2 MiB THP; avoids glibc brk _int_memalign leak on 16 MiB codewords)
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 unsafe extern "C" {
     fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
     fn mmap(
@@ -24,7 +27,10 @@ unsafe extern "C" {
     fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 unsafe fn alloc_mmap_hugepage(bytes: usize) -> Option<*mut u8> {
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
@@ -53,7 +59,10 @@ unsafe fn alloc_mmap_hugepage(bytes: usize) -> Option<*mut u8> {
 /// STLB misses on large PCS codewords, Merkle arenas, and sumcheck tables.
 #[inline]
 pub(crate) fn advise_hugepage(ptr: *mut u8, bytes: usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if bytes >= HUGEPAGE_THRESHOLD {
         const MADV_HUGEPAGE: i32 = 14;
         const PAGE: usize = 4096;
@@ -65,7 +74,10 @@ pub(crate) fn advise_hugepage(ptr: *mut u8, bytes: usize) {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     let _ = (ptr, bytes);
 }
 
@@ -216,7 +228,10 @@ impl AlignedBuf<crate::algebra::fields::Poly128> {
         let bytes = len
             .checked_mul(size_of::<T>())
             .expect("AlignedBuf allocation size overflow");
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if bytes >= HUGEPAGE_THRESHOLD
             && let Some(raw) = unsafe { alloc_mmap_hugepage(bytes) }
         {
@@ -266,7 +281,10 @@ impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
         let bytes = len
             .checked_mul(size_of::<T>())
             .expect("AlignedBuf allocation size overflow");
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if bytes >= HUGEPAGE_THRESHOLD
             && let Some(raw) = unsafe { alloc_mmap_hugepage(bytes) }
         {
@@ -347,13 +365,21 @@ impl<T> Drop for AlignedBuf<T> {
     fn drop(&mut self) {
         if self.len > 0 && size_of::<T>() > 0 {
             let bytes = self.len * size_of::<T>();
-            #[cfg(target_os = "linux")]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             if self.via_mmap {
                 unsafe {
                     let _ = munmap(self.ptr.as_ptr().cast::<core::ffi::c_void>(), bytes);
                 }
                 return;
             }
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let _ = self.via_mmap;
             let layout = Layout::from_size_align(bytes, self.align).unwrap();
             unsafe {
                 std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), layout);

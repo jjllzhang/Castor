@@ -97,9 +97,12 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
         };
     }
     let h = 1usize << BLAZE_LOG_ROWS;
-    let k = 1usize << (log_n - BLAZE_LOG_ROWS);
+    let log_k = log_n - BLAZE_LOG_ROWS;
+    let k = 1usize << log_k;
     let achieved_outer = (q_outer as f64) * (-(1.0 - BLAZE_CERTIFIED_HALF_DIST).log2());
     let achieved_bf = (q_bf as f64) * (4.0f64 / 3.0).log2();
+    // Rate-1/2 BaseFold linear-batching UDR proximity-gap round error `n_bf / |F| = 2^{log_k + 3} / 2^128`.
+    let bf_batch_bits = 128.0 - ((log_k + 3) as f64);
     PcsSecurityAudit {
         scheme: PcsScheme::Blaze.id().to_string(),
         display_name: PcsScheme::Blaze.display_name().to_string(),
@@ -113,7 +116,7 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
         codeword_cols: 4 * k,
         pow_bits: 0,
         target_bits: cfg.target_security_bits,
-        achieved_rbr_bits: achieved_outer.min(achieved_bf),
+        achieved_rbr_bits: achieved_outer.min(achieved_bf).min(bf_batch_bits),
         setup_failure_bits: Some(40.0), // [BCF+25, Thm 3.1] inverse-poly / asymptotic RAA distance failure
         commit_ood_bits: None,
         commit_binding_list_size: "1 (UDR assumption delta/2 = 0.095)".to_string(),
@@ -2660,9 +2663,17 @@ mod tests {
 
     #[test]
     fn blaze_rejects_forged_zero_matrix_evaluation_attack() {
-        // Reproduces the exact attack that broke the old 1-step BaseFold (7 unknowns / 2 eqs):
-        // Commit to an all-zero matrix, try to forge a nonzero evaluation by solving for fake
-        // `evals_at_rsc` or `final_comb_eval` after fixing `online_root` = 0.
+        // Simulates a full forging prover reproducing the exact zero-matrix attack that broke the
+        // old 1-step BaseFold (7 unknowns / 2 eqs):
+        //   1. Commit to an all-zero matrix (`outer_root` commits C = 0).
+        //   2. Claim a nonzero evaluation `fake_val` with `row_evals[0] = fake_val / w_row[0]`
+        //      (passes Step 1 row_evals check!).
+        //   3. Keep honest zero inner codewords `u1..u5 = 0`, valid HyperPlonk permutation trees,
+        //      and honest Steps 2–4 proofs (passes Steps 2, 3, 4a, 4b, 4c, 4d!).
+        //   4. Solve for a fake `evals_at_rsc[0]` AFTER `r_sc` so BaseFold Step 5a passes 100%.
+        //   5. In Step 5b, keep honest FRI / Merkle openings and try BOTH possible `final_comb_eval`
+        //      assignments (matching sumcheck vs matching `terminal_codeword`): verifier must
+        //      reject BOTH inside Step 5b!
         let log_n = 12usize;
         let zero_evals = Poly128::zero_vec(1 << log_n);
         let point = random_point(log_n, 0xDEAD_BEEF);
@@ -2670,23 +2681,380 @@ mod tests {
         let pcs = BlazePcs::new_unchecked_for_test(log_n, cfg);
         let prep = pcs.prepare_witness(&zero_evals);
         let (cm, _, _) = pcs.commit(&zero_evals, &prep).unwrap();
-        let (val, proof_blob, _, _) = pcs.eval(&cm, &zero_evals, &prep, &point, b"ctx").unwrap();
-        assert_eq!(val, Poly128::ZERO);
 
-        // Even if an attacker keeps honest zero codewords and tweaks `row_evals` + `batch_sc_msgs`
-        // to claim a nonzero evaluation, Step 5b binds `final_comb_eval` (1 scalar) simultaneously
-        // to `bf_sc_claim / eq(r_sc, r_bf)` and `terminal_codeword` (which is zero), so no forgery
-        // exists. Verify directly that tampering with `row_evals` + `value` is rejected.
-        let mut forged = proof_blob.inner.downcast_ref::<BlazeProof>().unwrap().clone();
-        let fake_val = Poly128::from_repr(0x1337);
-        forged.row_evals[0] += fake_val;
-        let forged_blob = PcsProofBlob {
-            inner: Box::new(forged),
-            pi_bytes: proof_blob.pi_bytes,
+        let committed = cm.inner.downcast_ref::<BlazeCommitted>().unwrap();
+        let BlazeOuterTree::Blake3(outer_tree) = &committed.tree else {
+            panic!("expected Blake3 outer tree");
         };
+        let BlazeOfflineOracle::Blake3(offline_oracle) = &pcs.offline_oracle else {
+            panic!("expected Blake3 offline oracle");
+        };
+
+        let h = 1usize << pcs.log_rows;
+        let k = 1usize << pcs.log_cols;
+        let total_cols = 4 * k;
+        let log_4k = pcs.log_cols + 2;
+        let (r_row, r_col) = point.split_at(pcs.log_rows);
+        let w_row = eq_table_p128(r_row);
+        assert_ne!(w_row[0], Poly128::ZERO);
+
+        let fake_val = Poly128::from_repr(0x1337);
+        let mut row_evals = Poly128::zero_vec(h);
+        row_evals[0] = fake_val * w_row[0].try_inverse().unwrap();
+
+        // Replay exact Fiat-Shamir transcript through Steps 1..4 with honest zero inner vectors.
+        let mut tr = Transcript::<Blake3Hash>::new(b"castor-bench-blaze-v2");
+        tr.absorb(b"prefix", b"ctx");
+        tr.absorb(b"outer-root", &outer_tree.root());
+        tr.absorb(b"offline-root", &offline_oracle.root());
+        tr.absorb_fields(b"point", &point);
+        tr.absorb_fields(b"value", &[fake_val]);
+        tr.absorb_fields(b"row-evals", &row_evals);
+
+        let row_weights: Vec<Poly128> = (0..h).map(|_| tr.field(b"blaze-row-w")).collect();
+        let y_fold = row_weights[0] * row_evals[0];
+        assert_ne!(y_fold, Poly128::ZERO);
+
+        let z = Poly128::zero_vec(total_cols);
+        let online_oracle = BaseFoldOracle::<Blake3Hash>::commit(
+            &[&z, &z, &z, &z, &z],
+            &pcs.inner_ntt,
+            pcs.online_domain,
+        );
+        let online_root = online_oracle.root();
+        tr.absorb(b"online-root", &online_root);
+
+        let mut unique_q = tr.columns_with_replacement(b"blaze-outer-q", pcs.q_outer, total_cols);
+        unique_q.sort_unstable();
+        unique_q.dedup();
+        let outer_columns = outer_tree.open(&committed.codeword, h, &unique_q, 0);
+        let c_stars = Poly128::zero_vec(unique_q.len());
+        tr.absorb_fields(b"blaze-outer-cstar", &c_stars);
+
+        let lam_q = tr.field(b"blaze-lam-q");
+        let mut selector = Poly128::zero_vec(total_cols);
+        let mut lam_pow = Poly128::ONE;
+        for &col_idx in &unique_q {
+            selector[col_idx] += lam_pow;
+            lam_pow *= lam_q;
+        }
+        let (outer_sc_msgs, r5, u5_at_r5, _) =
+            prove_quad_sumcheck(z.clone(), selector, &mut tr, b"blaze-outer-sc");
+        tr.absorb_fields(b"blaze-u5-r5", &[u5_at_r5]);
+
+        let geq_r5 = geq_table_p128(&r5);
+        let (acc2_sc_msgs, r4, u4_at_r4, _) =
+            prove_quad_sumcheck(z.clone(), geq_r5, &mut tr, b"blaze-acc2-sc");
+        tr.absorb_fields(b"blaze-u4-r4", &[u4_at_r4]);
+
+        let z3: Vec<Poly128> = (0..log_4k).map(|_| tr.field(b"blaze-z3")).collect();
+        let u3_at_z3 = Poly128::ZERO;
+        tr.absorb_fields(b"blaze-u3-z3", &[u3_at_z3]);
+        let geq_z3 = geq_table_p128(&z3);
+        let (acc1_sc_msgs, r2, u2_at_r2, _) =
+            prove_quad_sumcheck(z.clone(), geq_z3, &mut tr, b"blaze-acc1-sc");
+        tr.absorb_fields(b"blaze-u2-r2", &[u2_at_r2]);
+
+        let gamma1 = tr.field(b"blaze-perm-g1");
+        let gamma2 = tr.field(b"blaze-perm-g2");
+        let leaf_id: Vec<Poly128> = (0..total_cols)
+            .map(|j| gamma1 * Poly128::from_repr(j as u128) + gamma2)
+            .collect();
+        let leaf_p1: Vec<Poly128> = (0..total_cols)
+            .map(|j| gamma1 * pcs.pi1_field[j] + gamma2)
+            .collect();
+        let leaf_p2: Vec<Poly128> = (0..total_cols)
+            .map(|j| gamma1 * pcs.pi2_field[j] + gamma2)
+            .collect();
+        let (v0, p1) = build_hyperplonk_product_tree(&leaf_id);
+        let (v1, _) = build_hyperplonk_product_tree(&leaf_p1);
+        let (v2, p2) = build_hyperplonk_product_tree(&leaf_id);
+        let (v3, _) = build_hyperplonk_product_tree(&leaf_p2);
+        let perm_oracle = BaseFoldOracle::<Blake3Hash>::commit(
+            &[&v0, &v1, &v2, &v3],
+            &pcs.inner_ntt,
+            pcs.perm_domain,
+        );
+        let (perm, r_zc) = prove_perm_zerocheck(
+            [leaf_id.clone(), leaf_p1, leaf_id, leaf_p2],
+            [&v0, &v1, &v2, &v3],
+            [&z, &z, &z, &z, &pcs.pi1_field, &pcs.pi2_field],
+            perm_oracle.root(),
+            [p1, p2],
+            &mut tr,
+        );
+
+        let r_rep: Vec<Poly128> = (0..pcs.log_cols)
+            .map(|_| tr.field(b"blaze-rep-pt"))
+            .collect();
+        let s0 = tr.field(b"blaze-rep-s0");
+        let s1 = tr.field(b"blaze-rep-s1");
+        let u1_rep_val = Poly128::ZERO;
+        tr.absorb_fields(b"blaze-rep-val", &[u1_rep_val]);
+
+        let claims = build_blaze_basefold_claims(
+            log_4k,
+            r_col,
+            y_fold,
+            &r_rep,
+            s0,
+            s1,
+            u1_rep_val,
+            r2,
+            u2_at_r2,
+            z3,
+            u3_at_z3,
+            r4,
+            u4_at_r4,
+            r5,
+            u5_at_r5,
+            &r_zc,
+            &perm,
+        );
+        let all_polys: [&[Poly128]; NUM_BF_POLYS] = [
+            &z,
+            &z,
+            &z,
+            &z,
+            &z,
+            &v0,
+            &v1,
+            &v2,
+            &v3,
+            &pcs.pi1_field,
+            &pcs.pi2_field,
+        ];
+
+        // Step 5a: run honest sumcheck messages, then solve for fake `evals_at_rsc[0]` so
+        // `expected_batch == batch_claim` holds identically despite the forged `y_fold`.
+        let gammas: Vec<Poly128> = (0..claims.len()).map(|_| tr.field(b"bf-gamma")).collect();
+        let mut weights: Vec<Vec<Poly128>> = (0..NUM_BF_POLYS)
+            .map(|_| Poly128::zero_vec(total_cols))
+            .collect();
+        for (cl, &g) in claims.iter().zip(&gammas) {
+            let eq = eq_table_p128(&cl.point);
+            for (dst, &src) in weights[cl.poly_idx].iter_mut().zip(&eq) {
+                *dst += g * src;
+            }
+        }
+        let mut polys_cur: Vec<Vec<Poly128>> = all_polys.iter().map(|p| p.to_vec()).collect();
+        let mut batch_sc_msgs = Vec::with_capacity(log_4k);
+        let mut r_sc = Vec::with_capacity(log_4k);
+        for _ in 0..log_4k {
+            let half = polys_cur[0].len() >> 1;
+            let (mut s0_g, mut s2_g) = (Poly128::ZERO, Poly128::ZERO);
+            for i in 0..half {
+                for b in 0..NUM_BF_POLYS {
+                    let (w0, w1) = (weights[b][2 * i], weights[b][2 * i + 1]);
+                    let (f0, f1) = (polys_cur[b][2 * i], polys_cur[b][2 * i + 1]);
+                    s0_g += w0 * f0;
+                    s2_g += (w0 + w1) * (f0 + f1);
+                }
+            }
+            tr.absorb_fields(b"bf-batch-sc", &[s0_g, s2_g]);
+            let r = tr.field(b"bf-batch-r");
+            batch_sc_msgs.push(QuadMsg { g0: s0_g, g2: s2_g });
+            r_sc.push(r);
+            for b in 0..NUM_BF_POLYS {
+                weights[b] = fold_half_p128(&weights[b], r);
+                polys_cur[b] = fold_half_p128(&polys_cur[b], r);
+            }
+        }
+        let mut forged_evals_at_rsc: [Poly128; NUM_BF_POLYS] =
+            core::array::from_fn(|b| polys_cur[b][0]);
+        let r_sc_prod = r_sc.iter().copied().fold(Poly128::ONE, |a, b| a * b);
+        let coeff_0: Poly128 = claims
+            .iter()
+            .zip(&gammas)
+            .filter(|(cl, _)| cl.poly_idx == 0)
+            .map(|(cl, &g)| g * eq_eval_p128(&cl.point, &r_sc))
+            .fold(Poly128::ZERO, |a, b| a + b);
+        let fake_e0_shift = (r_sc_prod * gammas[0] * y_fold) * coeff_0.try_inverse().unwrap();
+        assert_ne!(fake_e0_shift, Poly128::ZERO);
+        forged_evals_at_rsc[0] += fake_e0_shift;
+        tr.absorb_fields(b"bf-evals-rsc", &forged_evals_at_rsc);
+
+        // Step 5b: run honest FRI on the true committed polynomials so every Merkle/FRI check
+        // passes, then test BOTH choices for the single scalar `final_comb_eval`.
+        let etas: [Poly128; NUM_BF_POLYS] = core::array::from_fn(|_| tr.field(b"bf-eta"));
+        let mut f_comb = Poly128::zero_vec(total_cols);
+        for idx in 0..total_cols {
+            let mut acc = Poly128::ZERO;
+            for b in 0..NUM_BF_POLYS {
+                acc += etas[b] * all_polys[b][idx];
+            }
+            f_comb[idx] = acc;
+        }
+        let mut w_comb = eq_table_p128(&r_sc);
+        let cw_len = total_cols * 2;
+        let mut cw = Poly128::zero_vec(cw_len);
+        for pos in 0..cw_len {
+            let mut acc = Poly128::ZERO;
+            for l in 0..5 {
+                acc += etas[l] * online_oracle.codeword[pos * 5 + l];
+            }
+            for l in 0..4 {
+                acc += etas[5 + l] * perm_oracle.codeword[pos * 4 + l];
+            }
+            for l in 0..2 {
+                acc += etas[9 + l] * offline_oracle.codeword[pos * 2 + l];
+            }
+            cw[pos] = acc;
+        }
+        let arities = basefold_arity_schedule(log_4k);
+        let mut bf_sc_msgs = Vec::with_capacity(log_4k);
+        let mut r_bf = Vec::with_capacity(log_4k);
+        let mut fri_trees = Vec::new();
+        let mut fri_roots = Vec::new();
+        let mut round = 0usize;
+        for (stage_idx, &arity) in arities.iter().enumerate() {
+            for _ in 0..arity {
+                let half = f_comb.len() >> 1;
+                let (mut s0_g, mut s2_g) = (Poly128::ZERO, Poly128::ZERO);
+                for i in 0..half {
+                    let (w0, w1) = (w_comb[2 * i], w_comb[2 * i + 1]);
+                    let (f0, f1) = (f_comb[2 * i], f_comb[2 * i + 1]);
+                    s0_g += w0 * f0;
+                    s2_g += (w0 + w1) * (f0 + f1);
+                }
+                tr.absorb_fields(b"bf-sc", &[s0_g, s2_g]);
+                let r = tr.field(b"bf-r");
+                bf_sc_msgs.push(QuadMsg { g0: s0_g, g2: s2_g });
+                r_bf.push(r);
+                w_comb = fold_half_p128(&w_comb, r);
+                f_comb = fold_half_p128(&f_comb, r);
+                cw = fri_fold_one_round(&cw, &pcs.inner_ntt, log_4k - round, r);
+                round += 1;
+            }
+            if stage_idx + 1 < arities.len() {
+                let leaf_w = 1usize << arities[stage_idx + 1];
+                let dom = TreeDomain::inner_dynamic(2 + stage_idx, Poly128::NUM_BYTES, leaf_w);
+                let tree = MerkleTree::<Blake3Hash>::new(&cw, leaf_w, dom);
+                let root = tree.root();
+                tr.absorb(b"bf-fri-root", &root);
+                fri_roots.push(root);
+                fri_trees.push((cw.clone(), tree, leaf_w));
+            }
+        }
+        let terminal_codeword = cw;
+        tr.absorb_fields(b"bf-term", &terminal_codeword);
+        while round < log_4k {
+            let half = f_comb.len() >> 1;
+            let (mut s0_g, mut s2_g) = (Poly128::ZERO, Poly128::ZERO);
+            for i in 0..half {
+                let (w0, w1) = (w_comb[2 * i], w_comb[2 * i + 1]);
+                let (f0, f1) = (f_comb[2 * i], f_comb[2 * i + 1]);
+                s0_g += w0 * f0;
+                s2_g += (w0 + w1) * (f0 + f1);
+            }
+            tr.absorb_fields(b"bf-sc", &[s0_g, s2_g]);
+            let r = tr.field(b"bf-r");
+            bf_sc_msgs.push(QuadMsg { g0: s0_g, g2: s2_g });
+            r_bf.push(r);
+            w_comb = fold_half_p128(&w_comb, r);
+            f_comb = fold_half_p128(&f_comb, r);
+            round += 1;
+        }
+        let true_final_comb_eval = f_comb[0];
+        let mut forged_bf_claim = Poly128::ZERO;
+        for (eta, &e) in etas.iter().zip(&forged_evals_at_rsc) {
+            forged_bf_claim += *eta * e;
+        }
+        for (&msg, &r) in bf_sc_msgs.iter().zip(&r_bf) {
+            forged_bf_claim = msg.eval(forged_bf_claim, r);
+        }
+        let sumcheck_matching_final =
+            forged_bf_claim * eq_eval_p128(&r_sc, &r_bf).try_inverse().unwrap();
+        assert_ne!(sumcheck_matching_final, true_final_comb_eval);
+
+        let build_forged_proof = |final_comb_eval: Poly128| -> PcsProofBlob {
+            let mut tr_q = tr.clone();
+            tr_q.absorb_fields(b"bf-final-eval", &[final_comb_eval]);
+            let coset0 = 1usize << arities[0];
+            let num_cosets0 = cw_len / coset0;
+            let mut q0 = tr_q.columns_with_replacement(b"bf-queries", pcs.q_bf, num_cosets0);
+            q0.sort_unstable();
+            q0.dedup();
+            let online_open = online_oracle
+                .tree
+                .open(&online_oracle.codeword, 5 * coset0, &q0, 0);
+            let perm_open = perm_oracle
+                .tree
+                .open(&perm_oracle.codeword, 4 * coset0, &q0, 0);
+            let offline_open = offline_oracle
+                .tree
+                .open(&offline_oracle.codeword, 2 * coset0, &q0, 0);
+            let mut fri_layer_opens = Vec::with_capacity(fri_trees.len());
+            let mut cur_q = q0;
+            for (stage_idx, (layer_cw, tree, leaf_w)) in fri_trees.iter().enumerate() {
+                let shift = arities[stage_idx + 1];
+                let mut next_q: Vec<usize> = cur_q.iter().map(|&idx| idx >> shift).collect();
+                next_q.sort_unstable();
+                next_q.dedup();
+                fri_layer_opens.push(tree.open(layer_cw, *leaf_w, &next_q, 0));
+                cur_q = next_q;
+            }
+            let proof = BlazeProof {
+                row_evals: row_evals.clone(),
+                u1_rep_val,
+                online_root,
+                outer_columns: outer_columns.clone(),
+                outer_sc_msgs: outer_sc_msgs.clone(),
+                u5_at_r5,
+                acc2_sc_msgs: acc2_sc_msgs.clone(),
+                u4_at_r4,
+                u3_at_z3,
+                acc1_sc_msgs: acc1_sc_msgs.clone(),
+                u2_at_r2,
+                perm: perm.clone(),
+                basefold: BaseFoldProof {
+                    batch_sc_msgs: batch_sc_msgs.clone(),
+                    evals_at_rsc: forged_evals_at_rsc,
+                    bf_sc_msgs: bf_sc_msgs.clone(),
+                    fri_roots: fri_roots.clone(),
+                    final_comb_eval,
+                    terminal_codeword: terminal_codeword.clone(),
+                    online_open,
+                    perm_open,
+                    offline_open,
+                    fri_layer_opens,
+                },
+            };
+            let pi_bytes = proof.pi_bytes();
+            PcsProofBlob {
+                inner: Box::new(proof),
+                pi_bytes,
+            }
+        };
+
+        // Strategy A: satisfy Step 5b sumcheck -> caught by `terminal_codeword` check.
+        let err_a = pcs
+            .verify(
+                &cm,
+                &point,
+                fake_val,
+                &build_forged_proof(sumcheck_matching_final),
+                b"ctx",
+            )
+            .unwrap_err();
         assert!(
-            pcs.verify(&cm, &point, fake_val, &forged_blob, b"ctx")
-                .is_err()
+            err_a.contains("BaseFold terminal evaluation mismatch"),
+            "unexpected Strategy A error: {err_a}"
+        );
+
+        // Strategy B: satisfy `terminal_codeword` -> caught by Step 5b sumcheck check.
+        let err_b = pcs
+            .verify(
+                &cm,
+                &point,
+                fake_val,
+                &build_forged_proof(true_final_comb_eval),
+                b"ctx",
+            )
+            .unwrap_err();
+        assert!(
+            err_b.contains("BaseFold Step 5b sumcheck final claim mismatch"),
+            "unexpected Strategy B error: {err_b}"
         );
     }
 }

@@ -278,7 +278,7 @@ pub struct FlockSnarkTimings {
 fn f128_slice_as_poly128(src: &[F128]) -> &[Poly128] {
     const {
         assert!(size_of::<Poly128>() == size_of::<F128>());
-        assert!(core::mem::align_of::<Poly128>() >= core::mem::align_of::<F128>());
+        assert!(core::mem::align_of::<F128>() >= core::mem::align_of::<Poly128>());
         assert!(cfg!(target_endian = "little"));
     }
     // SAFETY: Both are identical 16-byte little-endian `(lo: u64, hi: u64)` representations of
