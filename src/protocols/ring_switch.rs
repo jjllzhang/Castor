@@ -280,24 +280,50 @@ pub fn ring_switch_prove<H: HashSpec>(
     let eq_xi = eq_table(xi);
 
     // Build combined weight table `A[w] = sum_iota gamma_iota * sum_b eq_xi[b] * [eq(v^{(iota)}, w)]_b`
-    // via 16-byte LUT linear map (zero field multiplications per entry!).
-    let mut a_vec = build_combined_a_table(&eq_refs, &eq_xi, &gammas);
-    let mut g_vec = packed_witness.to_vec();
+    // via GFNI/AVX-512 F_2-linear transform (falling back to 16-byte LUT on non-GFNI targets),
+    // then immediately drop `eq_tables` before sumcheck to cut peak memory.
+    let a_vec = build_combined_a_table(&eq_refs, &eq_xi, &gammas);
+    drop(eq_tables);
 
     // Step 3: `m`-round quadratic sumcheck on `sum_w A(w) * g(w) = s_mix` (low-bit first).
+    // Round 0 reads borrowed `packed_witness` directly (zero 1 GiB witness clone!), and every
+    // subsequent round fuses folding the previous round with measuring the next round in one pass.
     let mut sumcheck = Vec::with_capacity(m);
     let mut r_point = Vec::with_capacity(m);
-    for _ in 0..m {
-        let [c0, c2] = quad_sumcheck_measure(&a_vec, &g_vec);
-        transcript.absorb_fields(b"ring-switch/v4/sc-msg", &[c0, c2]);
-        let r_j = transcript.field(b"ring-switch/v4/sc-r");
-        quad_sumcheck_fold_inplace(&mut a_vec, r_j);
-        quad_sumcheck_fold_inplace(&mut g_vec, r_j);
-        sumcheck.push([c0, c2]);
-        r_point.push(r_j);
-    }
-
-    let packed_eval = g_vec[0];
+    let packed_eval = if m == 0 {
+        packed_witness[0]
+    } else {
+        let mut msg = quad_sumcheck_measure(&a_vec, packed_witness);
+        transcript.absorb_fields(b"ring-switch/v4/sc-msg", &msg);
+        let r0 = transcript.field(b"ring-switch/v4/sc-r");
+        sumcheck.push(msg);
+        r_point.push(r0);
+        if m == 1 {
+            packed_witness[0] + r0 * (packed_witness[0] + packed_witness[1])
+        } else {
+            let (mut next_a, mut next_g, next_msg) =
+                quad_sumcheck_fold_and_measure(&a_vec, packed_witness, r0);
+            drop(a_vec);
+            msg = next_msg;
+            for round in 1..m {
+                transcript.absorb_fields(b"ring-switch/v4/sc-msg", &msg);
+                let r_j = transcript.field(b"ring-switch/v4/sc-r");
+                sumcheck.push(msg);
+                r_point.push(r_j);
+                if round + 1 < m {
+                    let (na, ng, nm) = quad_sumcheck_fold_and_measure(&next_a, &next_g, r_j);
+                    next_a = na;
+                    next_g = ng;
+                    msg = nm;
+                } else {
+                    let g0 = next_g[0];
+                    let g1 = next_g[1];
+                    next_g[0] = g0 + r_j * (g0 + g1);
+                }
+            }
+            next_g[0]
+        }
+    };
 
     Ok((
         RingSwitchProof {
@@ -507,9 +533,201 @@ pub(crate) fn transpose_128x128(elems: &mut [F; PACKING_DEGREE]) {
     }
 }
 
-/// Method-of-Four-Russians bit-slice fold computing `s_a^{(iota)} = sum_w eq_tables[iota][w] * bit_a(packed[w])`
+/// Bit-slice fold computing `s_a^{(iota)} = sum_w eq_tables[iota][w] * bit_a(packed[w])`
 /// for all `a in 0..128` and all `iota in 0..p` in a single parallel pass over `packed`.
+///
+/// Uses AVX-512 masked 512-bit XORs (`_mm512_mask_xor_epi64`) over L1-resident 512-element
+/// sub-blocks (16 ZMM accumulators per 64-bit half, zero SWAR transpose / LUT overhead), with a
+/// portable Method-of-Four-Russians fallback on non-AVX-512 targets.
 fn fold_bit_slices_m4r(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_DEGREE]> {
+    let n = packed.len();
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    if n >= 8 {
+        return fold_bit_slices_avx512(packed, eq_tables);
+    }
+
+    fold_bit_slices_m4r_scalar(packed, eq_tables)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+fn fold_bit_slices_avx512(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_DEGREE]> {
+    use core::arch::x86_64::*;
+
+    const NIB_TO_MASK8: [u8; 16] = [
+        0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC,
+        0xFF,
+    ];
+
+    let p = eq_tables.len();
+    let n = packed.len();
+    let chunk_elems = 4096usize.min(n).max(8);
+    let num_chunks = n / chunk_elems;
+
+    let fold_chunk = |cid: usize| -> Vec<[F; PACKING_DEGREE]> {
+        let start = cid * chunk_elems;
+        let end = start + chunk_elems;
+        let mut out = vec![[F::ZERO; PACKING_DEGREE]; p];
+
+        unsafe {
+            let mut sub = start;
+            while sub < end {
+                let sub_end = (sub + 512).min(end);
+                for iota in 0..p {
+                    let eq = eq_tables[iota];
+                    let acc_ptr = out[iota].as_mut_ptr();
+
+                    // Low 64 bits (`a in 0..64` -> 16 ZMM accumulators, 4 Poly128 per ZMM).
+                    let mut a0 = _mm512_loadu_si512(acc_ptr.add(0).cast());
+                    let mut a1 = _mm512_loadu_si512(acc_ptr.add(4).cast());
+                    let mut a2 = _mm512_loadu_si512(acc_ptr.add(8).cast());
+                    let mut a3 = _mm512_loadu_si512(acc_ptr.add(12).cast());
+                    let mut a4 = _mm512_loadu_si512(acc_ptr.add(16).cast());
+                    let mut a5 = _mm512_loadu_si512(acc_ptr.add(20).cast());
+                    let mut a6 = _mm512_loadu_si512(acc_ptr.add(24).cast());
+                    let mut a7 = _mm512_loadu_si512(acc_ptr.add(28).cast());
+                    let mut a8 = _mm512_loadu_si512(acc_ptr.add(32).cast());
+                    let mut a9 = _mm512_loadu_si512(acc_ptr.add(36).cast());
+                    let mut a10 = _mm512_loadu_si512(acc_ptr.add(40).cast());
+                    let mut a11 = _mm512_loadu_si512(acc_ptr.add(44).cast());
+                    let mut a12 = _mm512_loadu_si512(acc_ptr.add(48).cast());
+                    let mut a13 = _mm512_loadu_si512(acc_ptr.add(52).cast());
+                    let mut a14 = _mm512_loadu_si512(acc_ptr.add(56).cast());
+                    let mut a15 = _mm512_loadu_si512(acc_ptr.add(60).cast());
+
+                    for w in sub..sub_end {
+                        let lo = (*packed.get_unchecked(w)).lo();
+                        if lo == 0 {
+                            continue;
+                        }
+                        let v = _mm512_broadcast_i32x4(core::mem::transmute::<u128, __m128i>(
+                            (*eq.get_unchecked(w)).to_repr(),
+                        ));
+                        a0 = _mm512_mask_xor_epi64(a0, *NIB_TO_MASK8.get_unchecked((lo & 0xF) as usize), a0, v);
+                        a1 = _mm512_mask_xor_epi64(a1, *NIB_TO_MASK8.get_unchecked(((lo >> 4) & 0xF) as usize), a1, v);
+                        a2 = _mm512_mask_xor_epi64(a2, *NIB_TO_MASK8.get_unchecked(((lo >> 8) & 0xF) as usize), a2, v);
+                        a3 = _mm512_mask_xor_epi64(a3, *NIB_TO_MASK8.get_unchecked(((lo >> 12) & 0xF) as usize), a3, v);
+                        a4 = _mm512_mask_xor_epi64(a4, *NIB_TO_MASK8.get_unchecked(((lo >> 16) & 0xF) as usize), a4, v);
+                        a5 = _mm512_mask_xor_epi64(a5, *NIB_TO_MASK8.get_unchecked(((lo >> 20) & 0xF) as usize), a5, v);
+                        a6 = _mm512_mask_xor_epi64(a6, *NIB_TO_MASK8.get_unchecked(((lo >> 24) & 0xF) as usize), a6, v);
+                        a7 = _mm512_mask_xor_epi64(a7, *NIB_TO_MASK8.get_unchecked(((lo >> 28) & 0xF) as usize), a7, v);
+                        a8 = _mm512_mask_xor_epi64(a8, *NIB_TO_MASK8.get_unchecked(((lo >> 32) & 0xF) as usize), a8, v);
+                        a9 = _mm512_mask_xor_epi64(a9, *NIB_TO_MASK8.get_unchecked(((lo >> 36) & 0xF) as usize), a9, v);
+                        a10 = _mm512_mask_xor_epi64(a10, *NIB_TO_MASK8.get_unchecked(((lo >> 40) & 0xF) as usize), a10, v);
+                        a11 = _mm512_mask_xor_epi64(a11, *NIB_TO_MASK8.get_unchecked(((lo >> 44) & 0xF) as usize), a11, v);
+                        a12 = _mm512_mask_xor_epi64(a12, *NIB_TO_MASK8.get_unchecked(((lo >> 48) & 0xF) as usize), a12, v);
+                        a13 = _mm512_mask_xor_epi64(a13, *NIB_TO_MASK8.get_unchecked(((lo >> 52) & 0xF) as usize), a13, v);
+                        a14 = _mm512_mask_xor_epi64(a14, *NIB_TO_MASK8.get_unchecked(((lo >> 56) & 0xF) as usize), a14, v);
+                        a15 = _mm512_mask_xor_epi64(a15, *NIB_TO_MASK8.get_unchecked((lo >> 60) as usize), a15, v);
+                    }
+
+                    _mm512_storeu_si512(acc_ptr.add(0).cast(), a0);
+                    _mm512_storeu_si512(acc_ptr.add(4).cast(), a1);
+                    _mm512_storeu_si512(acc_ptr.add(8).cast(), a2);
+                    _mm512_storeu_si512(acc_ptr.add(12).cast(), a3);
+                    _mm512_storeu_si512(acc_ptr.add(16).cast(), a4);
+                    _mm512_storeu_si512(acc_ptr.add(20).cast(), a5);
+                    _mm512_storeu_si512(acc_ptr.add(24).cast(), a6);
+                    _mm512_storeu_si512(acc_ptr.add(28).cast(), a7);
+                    _mm512_storeu_si512(acc_ptr.add(32).cast(), a8);
+                    _mm512_storeu_si512(acc_ptr.add(36).cast(), a9);
+                    _mm512_storeu_si512(acc_ptr.add(40).cast(), a10);
+                    _mm512_storeu_si512(acc_ptr.add(44).cast(), a11);
+                    _mm512_storeu_si512(acc_ptr.add(48).cast(), a12);
+                    _mm512_storeu_si512(acc_ptr.add(52).cast(), a13);
+                    _mm512_storeu_si512(acc_ptr.add(56).cast(), a14);
+                    _mm512_storeu_si512(acc_ptr.add(60).cast(), a15);
+
+                    // High 64 bits (`a in 64..128` -> 16 ZMM accumulators).
+                    let mut b0 = _mm512_loadu_si512(acc_ptr.add(64).cast());
+                    let mut b1 = _mm512_loadu_si512(acc_ptr.add(68).cast());
+                    let mut b2 = _mm512_loadu_si512(acc_ptr.add(72).cast());
+                    let mut b3 = _mm512_loadu_si512(acc_ptr.add(76).cast());
+                    let mut b4 = _mm512_loadu_si512(acc_ptr.add(80).cast());
+                    let mut b5 = _mm512_loadu_si512(acc_ptr.add(84).cast());
+                    let mut b6 = _mm512_loadu_si512(acc_ptr.add(88).cast());
+                    let mut b7 = _mm512_loadu_si512(acc_ptr.add(92).cast());
+                    let mut b8 = _mm512_loadu_si512(acc_ptr.add(96).cast());
+                    let mut b9 = _mm512_loadu_si512(acc_ptr.add(100).cast());
+                    let mut b10 = _mm512_loadu_si512(acc_ptr.add(104).cast());
+                    let mut b11 = _mm512_loadu_si512(acc_ptr.add(108).cast());
+                    let mut b12 = _mm512_loadu_si512(acc_ptr.add(112).cast());
+                    let mut b13 = _mm512_loadu_si512(acc_ptr.add(116).cast());
+                    let mut b14 = _mm512_loadu_si512(acc_ptr.add(120).cast());
+                    let mut b15 = _mm512_loadu_si512(acc_ptr.add(124).cast());
+
+                    for w in sub..sub_end {
+                        let hi = (*packed.get_unchecked(w)).hi();
+                        if hi == 0 {
+                            continue;
+                        }
+                        let v = _mm512_broadcast_i32x4(core::mem::transmute::<u128, __m128i>(
+                            (*eq.get_unchecked(w)).to_repr(),
+                        ));
+                        b0 = _mm512_mask_xor_epi64(b0, *NIB_TO_MASK8.get_unchecked((hi & 0xF) as usize), b0, v);
+                        b1 = _mm512_mask_xor_epi64(b1, *NIB_TO_MASK8.get_unchecked(((hi >> 4) & 0xF) as usize), b1, v);
+                        b2 = _mm512_mask_xor_epi64(b2, *NIB_TO_MASK8.get_unchecked(((hi >> 8) & 0xF) as usize), b2, v);
+                        b3 = _mm512_mask_xor_epi64(b3, *NIB_TO_MASK8.get_unchecked(((hi >> 12) & 0xF) as usize), b3, v);
+                        b4 = _mm512_mask_xor_epi64(b4, *NIB_TO_MASK8.get_unchecked(((hi >> 16) & 0xF) as usize), b4, v);
+                        b5 = _mm512_mask_xor_epi64(b5, *NIB_TO_MASK8.get_unchecked(((hi >> 20) & 0xF) as usize), b5, v);
+                        b6 = _mm512_mask_xor_epi64(b6, *NIB_TO_MASK8.get_unchecked(((hi >> 24) & 0xF) as usize), b6, v);
+                        b7 = _mm512_mask_xor_epi64(b7, *NIB_TO_MASK8.get_unchecked(((hi >> 28) & 0xF) as usize), b7, v);
+                        b8 = _mm512_mask_xor_epi64(b8, *NIB_TO_MASK8.get_unchecked(((hi >> 32) & 0xF) as usize), b8, v);
+                        b9 = _mm512_mask_xor_epi64(b9, *NIB_TO_MASK8.get_unchecked(((hi >> 36) & 0xF) as usize), b9, v);
+                        b10 = _mm512_mask_xor_epi64(b10, *NIB_TO_MASK8.get_unchecked(((hi >> 40) & 0xF) as usize), b10, v);
+                        b11 = _mm512_mask_xor_epi64(b11, *NIB_TO_MASK8.get_unchecked(((hi >> 44) & 0xF) as usize), b11, v);
+                        b12 = _mm512_mask_xor_epi64(b12, *NIB_TO_MASK8.get_unchecked(((hi >> 48) & 0xF) as usize), b12, v);
+                        b13 = _mm512_mask_xor_epi64(b13, *NIB_TO_MASK8.get_unchecked(((hi >> 52) & 0xF) as usize), b13, v);
+                        b14 = _mm512_mask_xor_epi64(b14, *NIB_TO_MASK8.get_unchecked(((hi >> 56) & 0xF) as usize), b14, v);
+                        b15 = _mm512_mask_xor_epi64(b15, *NIB_TO_MASK8.get_unchecked((hi >> 60) as usize), b15, v);
+                    }
+
+                    _mm512_storeu_si512(acc_ptr.add(64).cast(), b0);
+                    _mm512_storeu_si512(acc_ptr.add(68).cast(), b1);
+                    _mm512_storeu_si512(acc_ptr.add(72).cast(), b2);
+                    _mm512_storeu_si512(acc_ptr.add(76).cast(), b3);
+                    _mm512_storeu_si512(acc_ptr.add(80).cast(), b4);
+                    _mm512_storeu_si512(acc_ptr.add(84).cast(), b5);
+                    _mm512_storeu_si512(acc_ptr.add(88).cast(), b6);
+                    _mm512_storeu_si512(acc_ptr.add(92).cast(), b7);
+                    _mm512_storeu_si512(acc_ptr.add(96).cast(), b8);
+                    _mm512_storeu_si512(acc_ptr.add(100).cast(), b9);
+                    _mm512_storeu_si512(acc_ptr.add(104).cast(), b10);
+                    _mm512_storeu_si512(acc_ptr.add(108).cast(), b11);
+                    _mm512_storeu_si512(acc_ptr.add(112).cast(), b12);
+                    _mm512_storeu_si512(acc_ptr.add(116).cast(), b13);
+                    _mm512_storeu_si512(acc_ptr.add(120).cast(), b14);
+                    _mm512_storeu_si512(acc_ptr.add(124).cast(), b15);
+                }
+                sub = sub_end;
+            }
+        }
+        out
+    };
+
+    let merge = |mut left: Vec<[F; PACKING_DEGREE]>, right: Vec<[F; PACKING_DEGREE]>| {
+        for (l, r) in left.iter_mut().zip(&right) {
+            for (a, &b) in l.iter_mut().zip(r) {
+                *a += b;
+            }
+        }
+        left
+    };
+
+    #[cfg(feature = "parallel")]
+    if n >= 16384 {
+        return (0..num_chunks)
+            .into_par_iter()
+            .map(fold_chunk)
+            .reduce(|| vec![[F::ZERO; PACKING_DEGREE]; p], merge);
+    }
+    (0..num_chunks)
+        .map(fold_chunk)
+        .fold(vec![[F::ZERO; PACKING_DEGREE]; p], merge)
+}
+
+#[allow(dead_code)]
+fn fold_bit_slices_m4r_scalar(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_DEGREE]> {
     let p = eq_tables.len();
     let n = packed.len();
 
@@ -634,9 +852,191 @@ fn fold_bit_slices_m4r(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_DEGR
         .fold(vec![[F::ZERO; PACKING_DEGREE]; p], merge)
 }
 
-/// Build `A[w] = sum_iota gamma[iota] * sum_{b=0..128} eq_xi[b] * bit_b(eq_tables[iota][w])`
-/// using 16-byte lookup tables (zero field multiplications per entry!).
+/// Build `A[w] = sum_iota gamma[iota] * sum_{b=0..128} eq_xi[b] * bit_b(eq_tables[iota][w])`.
+///
+/// Uses AVX-512 + GFNI (`VGF2P8AFFINEQB`) + VBMI (`VPERMI2B`) to evaluate each 128×128
+/// `F_2`-linear map across 8 elements at once directly in ZMM registers (zero L1/L2 gather tables),
+/// with a portable 16-byte LUT fallback on non-GFNI targets.
 fn build_combined_a_table(eq_tables: &[&[F]], eq_xi: &[F], gammas: &[F]) -> Vec<F> {
+    let n = eq_tables[0].len();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    ))]
+    if n >= 8 {
+        return build_combined_a_table_gfni(eq_tables, eq_xi, gammas);
+    }
+
+    build_combined_a_table_lut(eq_tables, eq_xi, gammas)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+fn build_combined_a_table_gfni(eq_tables: &[&[F]], eq_xi: &[F], gammas: &[F]) -> Vec<F> {
+    use core::arch::x86_64::*;
+
+    let n = eq_tables[0].len();
+    let p = eq_tables.len();
+    debug_assert!(n >= 8 && n.is_multiple_of(8));
+
+    // Precompute per-claim 16×16 blocks of 8×8 bit-matrices in GFNI `VGF2P8AFFINEQB` format.
+    // For input byte `c` and output byte `r`, `mat_qw[r][c]` stores 8 row bytes where byte `7 - i`
+    // holds the mask of input bits `j in 0..8` contributing to output bit `i`.
+    type GfniBitMatPair = ([[u64; 8]; 16], [[u64; 8]; 16]);
+    let mats: Vec<GfniBitMatPair> = gammas
+        .iter()
+        .map(|&g| {
+            let mut cols = [[0u8; 16]; PACKING_DEGREE];
+            for (b, slot) in cols.iter_mut().enumerate() {
+                *slot = (g * eq_xi[b]).to_le_bytes();
+            }
+            let mut m_lo = [[0u64; 8]; 16];
+            let mut m_hi = [[0u64; 8]; 16];
+            for c in 0..16 {
+                for r in 0..16 {
+                    let mut qw = 0u64;
+                    for out_bit in 0..8 {
+                        let mut row = 0u8;
+                        for in_bit in 0..8 {
+                            if ((cols[c * 8 + in_bit][r] >> out_bit) & 1) != 0 {
+                                row |= 1u8 << in_bit;
+                            }
+                        }
+                        qw |= u64::from(row) << (8 * (7 - out_bit));
+                    }
+                    if r < 8 {
+                        m_lo[c][r] = qw;
+                    } else {
+                        m_hi[c][r - 8] = qw;
+                    }
+                }
+            }
+            (m_lo, m_hi)
+        })
+        .collect();
+
+    // Byte permutation indices for transposing 8 Poly128 elements (2 ZMMs) <-> 16 u64 byte-planes.
+    let mut perm_tr_lo_arr = [0u8; 64];
+    let mut perm_tr_hi_arr = [0u8; 64];
+    let mut perm_un_0_arr = [0u8; 64];
+    let mut perm_un_1_arr = [0u8; 64];
+    for c in 0..8 {
+        for e in 0..8 {
+            perm_tr_lo_arr[8 * c + e] = (16 * e + c) as u8;
+            perm_tr_hi_arr[8 * c + e] = (16 * e + 8 + c) as u8;
+        }
+    }
+    for e in 0..4 {
+        for r in 0..16 {
+            perm_un_0_arr[16 * e + r] = (8 * r + e) as u8;
+            perm_un_1_arr[16 * e + r] = (8 * r + 4 + e) as u8;
+        }
+    }
+
+    let mut out_uninit = huge_uninit_vec::<F>(n);
+    let chunk = n.min(4096);
+
+    let fill_chunk = |(cid, dst): (usize, &mut [core::mem::MaybeUninit<F>])| {
+        let base = cid * chunk;
+        let len = dst.len();
+        debug_assert!(len.is_multiple_of(8));
+        unsafe {
+            let perm_tr_lo = _mm512_loadu_si512(perm_tr_lo_arr.as_ptr().cast());
+            let perm_tr_hi = _mm512_loadu_si512(perm_tr_hi_arr.as_ptr().cast());
+            let perm_un_0 = _mm512_loadu_si512(perm_un_0_arr.as_ptr().cast());
+            let perm_un_1 = _mm512_loadu_si512(perm_un_1_arr.as_ptr().cast());
+            let bcast = [
+                _mm512_set1_epi64(0),
+                _mm512_set1_epi64(1),
+                _mm512_set1_epi64(2),
+                _mm512_set1_epi64(3),
+                _mm512_set1_epi64(4),
+                _mm512_set1_epi64(5),
+                _mm512_set1_epi64(6),
+                _mm512_set1_epi64(7),
+            ];
+
+            // Preload per-claim ZMM matrix rows onto this thread's stack (2 KiB per claim).
+            let mut z_mats: Vec<([__m512i; 16], [__m512i; 16])> = Vec::with_capacity(p);
+            for (m_lo, m_hi) in &mats {
+                let mut zlo = [_mm512_setzero_si512(); 16];
+                let mut zhi = [_mm512_setzero_si512(); 16];
+                for c in 0..16 {
+                    zlo[c] = _mm512_loadu_si512(m_lo[c].as_ptr().cast());
+                    zhi[c] = _mm512_loadu_si512(m_hi[c].as_ptr().cast());
+                }
+                z_mats.push((zlo, zhi));
+            }
+
+            let dst_ptr = dst.as_mut_ptr().cast::<F>();
+            let mut off = 0usize;
+            while off < len {
+                let w = base + off;
+                let mut acc_lo = _mm512_setzero_si512();
+                let mut acc_hi = _mm512_setzero_si512();
+                for (eq_tbl, (zlo, zhi)) in eq_tables.iter().zip(z_mats.iter()) {
+                    let src_ptr = eq_tbl.as_ptr().add(w);
+                    let z0 = _mm512_loadu_si512(src_ptr.cast());
+                    let z1 = _mm512_loadu_si512(src_ptr.add(4).cast());
+                    let in_lo = _mm512_permutex2var_epi8(z0, perm_tr_lo, z1);
+                    let in_hi = _mm512_permutex2var_epi8(z0, perm_tr_hi, z1);
+
+                    for c in 0..8 {
+                        let x = _mm512_permutexvar_epi64(bcast[c], in_lo);
+                        acc_lo = _mm512_xor_si512(
+                            acc_lo,
+                            _mm512_gf2p8affine_epi64_epi8::<0>(x, zlo[c]),
+                        );
+                        acc_hi = _mm512_xor_si512(
+                            acc_hi,
+                            _mm512_gf2p8affine_epi64_epi8::<0>(x, zhi[c]),
+                        );
+                    }
+                    for c in 0..8 {
+                        let x = _mm512_permutexvar_epi64(bcast[c], in_hi);
+                        acc_lo = _mm512_xor_si512(
+                            acc_lo,
+                            _mm512_gf2p8affine_epi64_epi8::<0>(x, zlo[8 + c]),
+                        );
+                        acc_hi = _mm512_xor_si512(
+                            acc_hi,
+                            _mm512_gf2p8affine_epi64_epi8::<0>(x, zhi[8 + c]),
+                        );
+                    }
+                }
+                let out0 = _mm512_permutex2var_epi8(acc_lo, perm_un_0, acc_hi);
+                let out1 = _mm512_permutex2var_epi8(acc_lo, perm_un_1, acc_hi);
+                _mm512_storeu_si512(dst_ptr.add(off).cast(), out0);
+                _mm512_storeu_si512(dst_ptr.add(off + 4).cast(), out1);
+                off += 8;
+            }
+        }
+    };
+
+    if n >= 16384 {
+        out_uninit
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(fill_chunk);
+    } else {
+        out_uninit
+            .chunks_mut(chunk)
+            .enumerate()
+            .for_each(fill_chunk);
+    }
+    unsafe { assume_init_vec(out_uninit) }
+}
+
+#[allow(dead_code)]
+fn build_combined_a_table_lut(eq_tables: &[&[F]], eq_xi: &[F], gammas: &[F]) -> Vec<F> {
     let n = eq_tables[0].len();
     let p = eq_tables.len();
 
@@ -766,63 +1166,156 @@ fn quad_sumcheck_measure(a: &[F], g: &[F]) -> [F; 2] {
     measure_slice((a, g))
 }
 
-fn quad_sumcheck_fold_inplace(values: &mut Vec<F>, r: F) {
-    let half = values.len() / 2;
-    let mut dst_uninit = huge_uninit_vec::<F>(half);
+/// Fuse folding `(a, g)` at challenge `r` into half-size `(next_a, next_g)` WITH measuring the
+/// next quadratic sumcheck round `[c0, c2]` on `(next_a, next_g)` in a single memory pass.
+fn quad_sumcheck_fold_and_measure(a: &[F], g: &[F], r: F) -> (Vec<F>, Vec<F>, [F; 2]) {
+    let n = a.len();
+    debug_assert_eq!(n, g.len());
+    debug_assert!(n >= 4 && n.is_multiple_of(4));
+    let half = n / 2;
+    let mut next_a_u = huge_uninit_vec::<F>(half);
+    let mut next_g_u = huge_uninit_vec::<F>(half);
 
-    let fold_chunk = |(dst, src): (&mut [core::mem::MaybeUninit<F>], &[F])| {
+    #[allow(clippy::type_complexity)]
+    let process_chunk = |(dst_a, dst_g, src_a, src_g): (
+        &mut [core::mem::MaybeUninit<F>],
+        &mut [core::mem::MaybeUninit<F>],
+        &[F],
+        &[F],
+    )|
+     -> [F; 2] {
+        let len = dst_a.len();
+        debug_assert_eq!(dst_g.len(), len);
+        debug_assert_eq!(src_a.len(), 2 * len);
+        debug_assert_eq!(src_g.len(), 2 * len);
+        debug_assert!(len.is_multiple_of(2));
+
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
             target_feature = "vpclmulqdq"
         ))]
-        if dst.len() >= 4 {
+        if len >= 8 {
             use core::arch::x86_64::*;
 
             use crate::algebra::fields::poly128::avx512::{
-                broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4, store_128x4,
+                Acc128x4, broadcast_128x4, load_128x4, mul_128x4_prepped, prep_sum_128x4,
+                store_128x4,
             };
             unsafe {
                 let idx_even = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
                 let idx_odd = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
                 let rv = broadcast_128x4(r);
                 let rs = prep_sum_128x4(rv);
-                let dp = dst.as_mut_ptr().cast::<F>();
-                let sp = src.as_ptr();
-                let mut i = 0;
-                while i + 4 <= dst.len() {
-                    let z0 = load_128x4(sp.add(2 * i));
-                    let z1 = load_128x4(sp.add(2 * i + 4));
-                    let e = _mm512_permutex2var_epi64(z0, idx_even, z1);
-                    let o = _mm512_permutex2var_epi64(z0, idx_odd, z1);
-                    let f = _mm512_xor_si512(e, mul_128x4_prepped(_mm512_xor_si512(e, o), rv, rs));
-                    store_128x4(dp.add(i), f);
-                    i += 4;
+                let da = dst_a.as_mut_ptr().cast::<F>();
+                let dg = dst_g.as_mut_ptr().cast::<F>();
+                let sa = src_a.as_ptr();
+                let sg = src_g.as_ptr();
+                let mut acc0 = Acc128x4::zero();
+                let mut acc2 = Acc128x4::zero();
+                let mut i = 0usize;
+                while i + 8 <= len {
+                    // Fold 8 elements of `a` (`16 -> 8`) and deinterleave into `(na0, na1)`.
+                    let az0 = load_128x4(sa.add(2 * i));
+                    let az1 = load_128x4(sa.add(2 * i + 4));
+                    let ae0 = _mm512_permutex2var_epi64(az0, idx_even, az1);
+                    let ao0 = _mm512_permutex2var_epi64(az0, idx_odd, az1);
+                    let af0 = _mm512_xor_si512(
+                        ae0,
+                        mul_128x4_prepped(_mm512_xor_si512(ae0, ao0), rv, rs),
+                    );
+                    store_128x4(da.add(i), af0);
+
+                    let az2 = load_128x4(sa.add(2 * i + 8));
+                    let az3 = load_128x4(sa.add(2 * i + 12));
+                    let ae1 = _mm512_permutex2var_epi64(az2, idx_even, az3);
+                    let ao1 = _mm512_permutex2var_epi64(az2, idx_odd, az3);
+                    let af1 = _mm512_xor_si512(
+                        ae1,
+                        mul_128x4_prepped(_mm512_xor_si512(ae1, ao1), rv, rs),
+                    );
+                    store_128x4(da.add(i + 4), af1);
+
+                    // Fold 8 elements of `g` (`16 -> 8`) and deinterleave into `(ng0, ng1)`.
+                    let gz0 = load_128x4(sg.add(2 * i));
+                    let gz1 = load_128x4(sg.add(2 * i + 4));
+                    let ge0 = _mm512_permutex2var_epi64(gz0, idx_even, gz1);
+                    let go0 = _mm512_permutex2var_epi64(gz0, idx_odd, gz1);
+                    let gf0 = _mm512_xor_si512(
+                        ge0,
+                        mul_128x4_prepped(_mm512_xor_si512(ge0, go0), rv, rs),
+                    );
+                    store_128x4(dg.add(i), gf0);
+
+                    let gz2 = load_128x4(sg.add(2 * i + 8));
+                    let gz3 = load_128x4(sg.add(2 * i + 12));
+                    let ge1 = _mm512_permutex2var_epi64(gz2, idx_even, gz3);
+                    let go1 = _mm512_permutex2var_epi64(gz2, idx_odd, gz3);
+                    let gf1 = _mm512_xor_si512(
+                        ge1,
+                        mul_128x4_prepped(_mm512_xor_si512(ge1, go1), rv, rs),
+                    );
+                    store_128x4(dg.add(i + 4), gf1);
+
+                    // Accumulate next round's `(c0, c2)` while `(af0, af1, gf0, gf1)` are in ZMMs.
+                    let na0 = _mm512_permutex2var_epi64(af0, idx_even, af1);
+                    let na1 = _mm512_permutex2var_epi64(af0, idx_odd, af1);
+                    let ng0 = _mm512_permutex2var_epi64(gf0, idx_even, gf1);
+                    let ng1 = _mm512_permutex2var_epi64(gf0, idx_odd, gf1);
+                    acc0.mac(na0, ng0);
+                    acc2.mac(_mm512_xor_si512(na0, na1), _mm512_xor_si512(ng0, ng1));
+                    i += 8;
                 }
-                while i < dst.len() {
-                    let a = *sp.add(2 * i);
-                    let b = *sp.add(2 * i + 1);
-                    *dp.add(i) = a + r * (a + b);
-                    i += 1;
+                let mut c0 = acc0.reduce_horizontal();
+                let mut c2 = acc2.reduce_horizontal();
+                while i < len {
+                    let a0 = *sa.add(2 * i) + r * (*sa.add(2 * i) + *sa.add(2 * i + 1));
+                    let a1 = *sa.add(2 * i + 2) + r * (*sa.add(2 * i + 2) + *sa.add(2 * i + 3));
+                    let g0 = *sg.add(2 * i) + r * (*sg.add(2 * i) + *sg.add(2 * i + 1));
+                    let g1 = *sg.add(2 * i + 2) + r * (*sg.add(2 * i + 2) + *sg.add(2 * i + 3));
+                    *da.add(i) = a0;
+                    *da.add(i + 1) = a1;
+                    *dg.add(i) = g0;
+                    *dg.add(i + 1) = g1;
+                    c0 += a0 * g0;
+                    c2 += (a0 + a1) * (g0 + g1);
+                    i += 2;
                 }
+                return [c0, c2];
             }
-            return;
         }
-        let (pairs, _) = src.as_chunks::<2>();
-        for (d, pair) in dst.iter_mut().zip(pairs) {
-            d.write(pair[0] + r * (pair[0] + pair[1]));
+
+        let mut c0 = F::ZERO;
+        let mut c2 = F::ZERO;
+        for i in (0..len).step_by(2) {
+            let a0 = src_a[2 * i] + r * (src_a[2 * i] + src_a[2 * i + 1]);
+            let a1 = src_a[2 * i + 2] + r * (src_a[2 * i + 2] + src_a[2 * i + 3]);
+            let g0 = src_g[2 * i] + r * (src_g[2 * i] + src_g[2 * i + 1]);
+            let g1 = src_g[2 * i + 2] + r * (src_g[2 * i + 2] + src_g[2 * i + 3]);
+            dst_a[i].write(a0);
+            dst_a[i + 1].write(a1);
+            dst_g[i].write(g0);
+            dst_g[i + 1].write(g1);
+            c0 += a0 * g0;
+            c2 += (a0 + a1) * (g0 + g1);
         }
+        [c0, c2]
     };
 
-    if half >= 16384 {
-        dst_uninit
+    let msg = if half >= 16384 {
+        next_a_u
             .par_chunks_mut(2048)
-            .zip(values.par_chunks(4096))
-            .for_each(fold_chunk);
+            .zip(next_g_u.par_chunks_mut(2048))
+            .zip(a.par_chunks(4096))
+            .zip(g.par_chunks(4096))
+            .map(|(((da, dg), sa), sg)| process_chunk((da, dg, sa, sg)))
+            .reduce(|| [F::ZERO; 2], |x, y| [x[0] + y[0], x[1] + y[1]])
     } else {
-        fold_chunk((&mut dst_uninit, values));
-    }
-    *values = unsafe { assume_init_vec(dst_uninit) };
+        process_chunk((&mut next_a_u, &mut next_g_u, a, g))
+    };
+
+    // SAFETY: Every slot of `next_a_u` and `next_g_u` was initialized above.
+    unsafe { (assume_init_vec(next_a_u), assume_init_vec(next_g_u), msg) }
 }
 
 #[cfg(test)]
@@ -863,6 +1356,31 @@ mod tests {
         }
         transpose_128x128(&mut mat);
         assert_eq!(mat, orig);
+    }
+
+    #[test]
+    fn simd_ring_switch_kernels_match_scalar_reference() {
+        let mut rng = StdRng::seed_from_u64(0x5253_513D);
+        // Verify all 128 basis vectors + random values for both `fold_bit_slices` and `build_combined_a_table`.
+        let mut packed: Vec<F> = (0..128).map(F::basis_power).collect();
+        while packed.len() < 1024 {
+            packed.push(F::random(&mut rng));
+        }
+        let eq0: Vec<F> = (0..1024)
+            .map(|i| if i < 128 { F::basis_power(i) } else { F::random(&mut rng) })
+            .collect();
+        let eq1: Vec<F> = (0..1024).map(|_| F::random(&mut rng)).collect();
+        let eq_refs = [eq0.as_slice(), eq1.as_slice()];
+
+        let folded_simd = fold_bit_slices_m4r(&packed, &eq_refs);
+        let folded_ref = fold_bit_slices_m4r_scalar(&packed, &eq_refs);
+        assert_eq!(folded_simd, folded_ref, "fold_bit_slices SIMD mismatch");
+
+        let eq_xi: Vec<F> = (0..128).map(|_| F::random(&mut rng)).collect();
+        let gammas = [F::random(&mut rng), F::random(&mut rng)];
+        let a_simd = build_combined_a_table(&eq_refs, &eq_xi, &gammas);
+        let a_ref = build_combined_a_table_lut(&eq_refs, &eq_xi, &gammas);
+        assert_eq!(a_simd, a_ref, "build_combined_a_table GFNI mismatch");
     }
 
     fn eval_prefix_weighted_direct(bits: &[bool], claim: &PrefixWeightedClaim) -> F {

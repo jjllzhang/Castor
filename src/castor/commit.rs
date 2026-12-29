@@ -122,23 +122,23 @@ impl Code {
             .encode_parity(witness, self.verifier.params.rows()))
     }
 
-    pub(crate) fn commit_with_timings<H: HashSpec>(
+    pub(crate) fn commit_detached_with_timings<H: HashSpec>(
         &self,
-        witness: Vec<F>,
-    ) -> Result<(CastorCommitment, CommitmentData<H>, CommitTimings), CastorError> {
-        self.check_witness(&witness)?;
+        witness: &[F],
+    ) -> Result<(CastorCommitment, DetachedCommitmentData<H>, CommitTimings), CastorError> {
+        self.check_witness(witness)?;
         let rows = self.verifier.params.rows();
         let domain = TreeDomain::outer_main(F::NUM_BYTES, rows);
 
         let start = Instant::now();
-        let (parity, tree) = self.encoder.encode_and_commit::<H>(&witness, rows, domain);
+        let (parity, tree) = self.encoder.encode_and_commit::<H>(witness, rows, domain);
         let root = tree.root();
         let encode_and_merkle = start.elapsed();
 
         let start = Instant::now();
         let (zetas, ell_0) = self.verifier.outer_ood::<H>(&root);
         let zeta_refs: Vec<&[F]> = zetas.iter().map(Vec::as_slice).collect();
-        let row_tags = evaluate_rows_at_points(&witness, rows, &zeta_refs);
+        let row_tags = evaluate_rows_at_points(witness, rows, &zeta_refs);
         let outer_tags = start.elapsed();
 
         let commitment = CastorCommitment {
@@ -147,8 +147,7 @@ impl Code {
         };
         Ok((
             commitment,
-            CommitmentData {
-                witness,
+            DetachedCommitmentData {
                 parity,
                 tree,
                 row_tags,
@@ -160,6 +159,26 @@ impl Code {
                 encode_and_merkle,
                 outer_tags,
             },
+        ))
+    }
+
+    pub(crate) fn commit_with_timings<H: HashSpec>(
+        &self,
+        witness: Vec<F>,
+    ) -> Result<(CastorCommitment, CommitmentData<H>, CommitTimings), CastorError> {
+        let (commitment, detached, timings) = self.commit_detached_with_timings::<H>(&witness)?;
+        Ok((
+            commitment,
+            CommitmentData {
+                witness,
+                parity: detached.parity,
+                tree: detached.tree,
+                row_tags: detached.row_tags,
+                ell_0: detached.ell_0,
+                params: detached.params,
+                param_id: detached.param_id,
+            },
+            timings,
         ))
     }
 
@@ -422,6 +441,18 @@ impl Code {
         Ok(())
     }
 
+    pub(crate) fn check_detached_data<H: HashSpec>(
+        &self,
+        data: &DetachedCommitmentData<H>,
+    ) -> Result<(), CastorError> {
+        if data.params != self.verifier.params || data.param_id != self.verifier.param_id {
+            return Err(CastorError::InvalidInput(
+                "commitment data does not match setup",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_joint_data<H: HashSpec>(
         &self,
         data: &JointCommitmentData<H>,
@@ -547,6 +578,46 @@ pub(crate) fn sample_spectra(params: PcsParams, rng: &mut impl Rng) -> Vec<F> {
     (params.cols()..params.encoded_cols())
         .map(|_| F::random(rng))
         .collect()
+}
+
+/// Single-table commitment prover state without owning a duplicate witness buffer.
+///
+/// Use with [`CastorPcs::commit_detached_with_timings`] and [`CastorPcs::eval_detached`] when
+/// the caller already owns `&[F]` and wants zero-copy commitment/evaluation.
+pub struct DetachedCommitmentData<H: HashSpec = Blake3Hash> {
+    parity: AlignedBuf<F>,
+    tree: MerkleTree<H>,
+    pub(crate) row_tags: Vec<F>,
+    pub(crate) ell_0: Digest,
+    params: PcsParams,
+    param_id: Digest,
+}
+
+impl<H: HashSpec> DetachedCommitmentData<H> {
+    pub fn root(&self) -> Digest {
+        self.tree.root()
+    }
+
+    pub fn ell_0(&self) -> Digest {
+        self.ell_0
+    }
+
+    pub fn commitment(&self) -> CastorCommitment {
+        CastorCommitment {
+            root: self.tree.root(),
+            row_tags: self.row_tags.clone(),
+        }
+    }
+
+    pub(crate) fn open_columns(&self, witness: &[F], indices: &[usize]) -> MainOpening<F> {
+        self.tree.open_split(
+            witness,
+            &self.parity,
+            self.params.rows(),
+            indices,
+            self.params.cap_log(),
+        )
+    }
 }
 
 /// Retained single-table witness, parity columns, Merkle tree, commit OOD tags, and `ell_0`.

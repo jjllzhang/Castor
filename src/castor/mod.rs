@@ -16,7 +16,10 @@ mod prover;
 mod tests;
 mod verifier;
 
-pub use commit::{CastorCommitment, CommitmentData, JointCommitment, JointCommitmentData, OpenAux};
+pub use commit::{
+    CastorCommitment, CommitmentData, DetachedCommitmentData, JointCommitment,
+    JointCommitmentData, OpenAux,
+};
 use commit::{Code, ColumnVerifier};
 pub use params::{
     CastorConfig, CastorError, CastorSecurityBudget, JohnsonRadiusMode, Params, PcsParams,

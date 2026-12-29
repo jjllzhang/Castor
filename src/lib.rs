@@ -95,7 +95,8 @@ pub use algebra::{
 pub use buffer::AlignedBuf;
 pub use castor::{
     BatchCastorProof, BatchOuterOpenings, CastorCommitment, CastorConfig, CastorError, CastorPcs,
-    CastorProof, CastorSecurityBudget, CastorVerifier, CommitmentData, EvalClaim,
+    CastorProof, CastorSecurityBudget, CastorVerifier, CommitmentData, DetachedCommitmentData,
+    EvalClaim,
     JohnsonRadiusMode, JointCommitment, JointCommitmentData, OpenAux, Params, PcsParams,
     ProximityBudget, fold_eps_bits, fold_round_bits, johnson_list_bound, johnson_max_radius,
     min_with_replacement_queries, min_without_replacement_queries, ood_collision_bits,

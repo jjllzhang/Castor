@@ -191,6 +191,13 @@ pub trait DensePcs: Send + Sync {
         }
     }
 
+    /// Whether this backend exclusively reads its witness from [`PreparedWitness`] during
+    /// `commit`/`eval`, allowing benchmark harnesses to drop the raw `Poly128` vector right after
+    /// `prepare_witness` instead of holding two full witness copies in RSS.
+    fn uses_prepared_witness_only(&self) -> bool {
+        false
+    }
+
     /// Commit to the dense polynomial `evals[0..2^m]` (LSB-first `Poly128`).
     /// Returns `(handle, commit_ms, optional_encode_merkle_ms, optional_outer_tags_ms)`.
     fn commit(

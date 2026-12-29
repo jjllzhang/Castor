@@ -13,8 +13,8 @@ use super::{
     proof::{BatchCastorProof, BatchOuterOpenings, CastorProof, EvalClaim},
 };
 use crate::{
-    CastorCommitment, CastorError, ChallengeField as F, CommitTimings, CommitmentData, EvalTimings,
-    PcsParams, Transcript, VerifyTimings,
+    CastorCommitment, CastorError, ChallengeField as F, CommitTimings, CommitmentData,
+    DetachedCommitmentData, EvalTimings, PcsParams, Transcript, VerifyTimings,
     algebra::{
         fields::BinaryField,
         multilinear::{
@@ -103,6 +103,14 @@ impl<H: HashSpec> CastorPcs<H> {
         self.code.commit_with_timings::<H>(witness)
     }
 
+    /// Commit to a borrowed witness slice without cloning it into the returned prover state.
+    pub fn commit_detached_with_timings(
+        &self,
+        witness: &[F],
+    ) -> Result<(CastorCommitment, DetachedCommitmentData<H>, CommitTimings), CastorError> {
+        self.code.commit_detached_with_timings::<H>(witness)
+    }
+
     pub fn commit_joint(
         &self,
         witnesses: Vec<Vec<F>>,
@@ -140,6 +148,61 @@ impl<H: HashSpec> CastorPcs<H> {
     ) -> Result<(), CastorError> {
         self.code
             .verify_open_joint::<H>(commitment, block_idx, witness, aux, radius)
+    }
+
+    /// Single-table multilinear evaluation proof against a detached commitment and borrowed witness.
+    pub fn eval_detached(
+        &self,
+        data: &DetachedCommitmentData<H>,
+        witness: &[F],
+        point: &[F],
+        transcript: &mut Transcript<H>,
+    ) -> Result<(F, CastorProof, EvalTimings), CastorError> {
+        self.code.check_detached_data(data)?;
+        self.code.check_witness(witness)?;
+        if point.len() != self.params().ell() {
+            return Err(CastorError::InvalidInput(
+                "evaluation point has wrong length",
+            ));
+        }
+        let rows = self.params().rows();
+        let (row_pt, col_pt) = point.split_at(self.params().log_rows());
+        let row_evals = evaluate_rows_at_points(witness, rows, &[col_pt]);
+        let y = dot(&eq_table(row_pt), &row_evals);
+
+        let claim = EvalClaim {
+            table_idx: 0,
+            point,
+            value: y,
+        };
+        let (batch_proof, timings) = self.prove_core(
+            ProofMode::Single,
+            &[witness],
+            &[&data.row_tags],
+            &[data.ell_0],
+            &[data.root()],
+            None,
+            &[claim],
+            Some(&row_evals),
+            |unique_q| BatchOuterOpenings::Joint(data.open_columns(witness, unique_q)),
+            transcript,
+        );
+        let BatchOuterOpenings::Joint(columns) = batch_proof.columns else {
+            unreachable!()
+        };
+        Ok((
+            y,
+            CastorProof {
+                outer_folds: batch_proof.outer_folds,
+                spectrum_root: batch_proof.spectrum_root,
+                inner_prelocks: batch_proof.inner_prelocks,
+                columns,
+                sumcheck: batch_proof.sumcheck,
+                endpoints: batch_proof.endpoints,
+                inner: batch_proof.inner,
+            },
+            timings,
+        ))
     }
 
     /// Single-table multilinear evaluation proof.

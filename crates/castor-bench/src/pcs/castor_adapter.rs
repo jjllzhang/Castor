@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use castor::{
     Blake3Hash, CastorCommitment, CastorPcs, CastorProof, CastorSecurityBudget, CastorVerifier,
-    CommitmentData, HashSpec, JohnsonRadiusMode, PcsParams, Poly128, ProximityBudget,
+    DetachedCommitmentData, HashSpec, JohnsonRadiusMode, PcsParams, Poly128, ProximityBudget,
     RsBeepSchedule, Sha256Hash, Transcript,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -27,8 +27,8 @@ enum CastorInner {
 }
 
 enum CastorCommittedInner {
-    Blake3(CastorCommitment, CommitmentData<Blake3Hash>),
-    Sha256(CastorCommitment, CommitmentData<Sha256Hash>),
+    Blake3(CastorCommitment, DetachedCommitmentData<Blake3Hash>),
+    Sha256(CastorCommitment, DetachedCommitmentData<Sha256Hash>),
 }
 
 pub struct CastorAdapterPcs {
@@ -209,12 +209,12 @@ fn new_transcript<H: HashSpec>(prefix: &[u8]) -> Transcript<H> {
 
 fn commit_typed<H: HashSpec>(
     prover: &CastorPcs<H>,
-    witness: Vec<Poly128>,
-    wrap: impl FnOnce(CastorCommitment, CommitmentData<H>) -> CastorCommittedInner,
+    witness: &[Poly128],
+    wrap: impl FnOnce(CastorCommitment, DetachedCommitmentData<H>) -> CastorCommittedInner,
 ) -> Result<(CommittedHandle, f64, Option<(f64, f64)>), String> {
     let t0 = Instant::now();
     let (cm, data, timings) = prover
-        .commit_with_timings(witness)
+        .commit_detached_with_timings(witness)
         .map_err(|e| format!("Castor commit failed: {e}"))?;
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let cm_bytes = cm.size_bytes();
@@ -254,14 +254,12 @@ impl DensePcs for CastorAdapterPcs {
         _prepared: &PreparedWitness,
     ) -> Result<(CommittedHandle, f64, Option<(f64, f64)>), String> {
         let _ = self.cfg;
-        // Clone witness outside timed `commit` (a single-use prover transfers Vec ownership in O(1)).
-        let witness_owned = evals.to_vec();
         match &self.inner {
             CastorInner::Blake3 { prover, .. } => {
-                commit_typed(prover, witness_owned, CastorCommittedInner::Blake3)
+                commit_typed(prover, evals, CastorCommittedInner::Blake3)
             }
             CastorInner::Sha256 { prover, .. } => {
-                commit_typed(prover, witness_owned, CastorCommittedInner::Sha256)
+                commit_typed(prover, evals, CastorCommittedInner::Sha256)
             }
         }
     }
@@ -269,7 +267,7 @@ impl DensePcs for CastorAdapterPcs {
     fn eval(
         &self,
         committed: &CommittedHandle,
-        _evals: &[Poly128],
+        evals: &[Poly128],
         _prepared: &PreparedWitness,
         point: &[Poly128],
         prefix_transcript: &[u8],
@@ -283,13 +281,13 @@ impl DensePcs for CastorAdapterPcs {
             (CastorInner::Blake3 { prover, .. }, CastorCommittedInner::Blake3(_, data)) => {
                 let mut tr = new_transcript::<Blake3Hash>(prefix_transcript);
                 prover
-                    .eval(data, point, &mut tr)
+                    .eval_detached(data, evals, point, &mut tr)
                     .map_err(|e| format!("Castor eval failed: {e}"))?
             }
             (CastorInner::Sha256 { prover, .. }, CastorCommittedInner::Sha256(_, data)) => {
                 let mut tr = new_transcript::<Sha256Hash>(prefix_transcript);
                 prover
-                    .eval(data, point, &mut tr)
+                    .eval_detached(data, evals, point, &mut tr)
                     .map_err(|e| format!("Castor eval failed: {e}"))?
             }
             _ => return Err("Castor hash mismatch".to_string()),

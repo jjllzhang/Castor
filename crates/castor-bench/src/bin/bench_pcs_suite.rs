@@ -9,8 +9,9 @@ use std::time::Instant;
 use castor_bench::{
     common::{
         HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices,
-        parse_usize_list, random_point, random_poly128_vec, self_peak_rss_mib, sibling_csv_path,
-        spawn_self_worker, stabilize_current_cpu_clock, stabilize_rayon_pool_clocks,
+        parse_usize_list, pin_current_thread_to_first_cpu, random_point, random_poly128_vec,
+        self_peak_rss_mib, sibling_csv_path, spawn_self_worker, stabilize_current_cpu_clock,
+        stabilize_rayon_pool_clocks,
     },
     pcs::{CastorInternalBreakdown, PcsBackendConfig, PcsScheme, build_pcs},
 };
@@ -154,8 +155,13 @@ fn run_worker(args: &Args) {
     let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
 
     let n = 1usize << log_n;
-    let evals = random_poly128_vec(n, args.seed ^ (log_n as u64));
+    let mut evals = random_poly128_vec(n, args.seed ^ (log_n as u64));
     let prep = pcs.prepare_witness(&evals);
+    if pcs.uses_prepared_witness_only() {
+        // Release raw `Poly128` witness buffer once the backend owns its prepared layout
+        // (avoids double-counting witness RSS for backends like FRI-Binius).
+        evals = Vec::new();
+    }
     let point = random_point(log_n, args.seed ^ 0x9999 ^ (log_n as u64));
 
     // Only construct an isolated 1-thread verify pool when the prover pool uses multiple threads;
@@ -166,6 +172,7 @@ fn run_worker(args: &Args) {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .stack_size(16 << 20)
+                .start_handler(|_| pin_current_thread_to_first_cpu())
                 .build()
                 .expect("1T verify pool"),
         )
@@ -176,11 +183,11 @@ fn run_worker(args: &Args) {
     let run_verify = |cm: &_, pt: &[castor::algebra::fields::Poly128], val, proof: &_| -> f64 {
         if let Some(pool) = &verify_pool {
             pool.install(|| {
-                stabilize_current_cpu_clock(35);
+                stabilize_current_cpu_clock(100);
                 pcs.verify(cm, pt, val, proof, &[]).expect("verify")
             })
         } else {
-            stabilize_current_cpu_clock(15);
+            stabilize_current_cpu_clock(25);
             pcs.verify(cm, pt, val, proof, &[]).expect("verify")
         }
     };

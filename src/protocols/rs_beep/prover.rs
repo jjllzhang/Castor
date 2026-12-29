@@ -15,7 +15,7 @@ use crate::{
             dot, eq_table, eval_halves_and_quad_step, eval_mle_points, fold_high_bit_inplace,
             scale_and_add_eq_tables,
         },
-        ntt::{encode, transpose_encode_sparse_add_into},
+        ntt::{encode_interleaved_and_commit, transpose_encode_sparse_add_into},
     },
     buffer::{assume_init_vec, fill_uninit_slice, huge_uninit_vec, write_slice},
     hash::{Blake3Hash, Digest, HashSpec, TreeDomain},
@@ -54,44 +54,7 @@ impl<H: HashSpec> InterleavedRsTable<H> {
                 row_slices.push(row);
             }
         }
-        let codewords: Vec<Vec<F>> = if n <= 1_048_576 && n * leaf_width >= 32768 {
-            row_slices
-                .par_iter()
-                .map(|&row| encode(row, log_blowup))
-                .collect()
-        } else {
-            row_slices
-                .iter()
-                .map(|&row| encode(row, log_blowup))
-                .collect()
-        };
-
-        let mut packed_uninit = huge_uninit_vec::<F>(n * leaf_width);
-        let chunk_cols = n.min(256);
-        let write_chunk = |(cid, dst_chunk): (usize, &mut [core::mem::MaybeUninit<F>])| {
-            let col_base = cid * chunk_cols;
-            for local_c in 0..chunk_cols {
-                let col = col_base + local_c;
-                let off = local_c * leaf_width;
-                for (r, cw) in codewords.iter().enumerate() {
-                    dst_chunk[off + r].write(cw[col]);
-                }
-            }
-        };
-        if n * leaf_width >= 32768 {
-            packed_uninit
-                .par_chunks_exact_mut(chunk_cols * leaf_width)
-                .enumerate()
-                .for_each(write_chunk);
-        } else {
-            packed_uninit
-                .chunks_exact_mut(chunk_cols * leaf_width)
-                .enumerate()
-                .for_each(write_chunk);
-        }
-        drop(codewords);
-        let packed = unsafe { assume_init_vec(packed_uninit) };
-        let tree = MerkleTree::<H>::new(&packed, leaf_width, domain);
+        let (packed, tree) = encode_interleaved_and_commit::<H>(&row_slices, log_blowup, domain);
         Self {
             packed,
             leaf_width,

@@ -3,7 +3,7 @@
 //! `castor::Poly128`, 100-bit pure RBR, 0-bit PoW, pluggable `BLAKE3` / `SHA-256` Merkle tree &
 //! Fiat-Shamir).
 
-use std::time::Instant;
+use std::{sync::Mutex, time::Instant};
 
 use binius_alloc::GlobalAllocator;
 use binius_field::{Ghash128b, PackedField, arch::OptimalPackedB128};
@@ -24,7 +24,10 @@ use binius_iop_prover::{
 };
 use binius_math::{
     FieldBuffer,
-    multilinear::eq::{eq_ind, eq_ind_partial_eval},
+    multilinear::{
+        eq::{eq_ind, eq_ind_partial_eval},
+        evaluate::evaluate as binius_evaluate_mle,
+    },
     ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
 };
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::HasherChallenger};
@@ -32,7 +35,7 @@ use castor::algebra::fields::Poly128;
 use rayon::prelude::*;
 
 use crate::{
-    common::{HashChoice, evaluate_multilinear_lsb, poly128_to_ghash},
+    common::{HashChoice, ghash_to_poly128, poly128_to_ghash},
     pcs::{
         CastorInternalBreakdown, CommittedHandle, DensePcs, PcsBackendConfig, PcsProofBlob,
         PcsScheme, PcsSecurityAudit, PreparedWitness,
@@ -62,13 +65,13 @@ enum FriCommittedInner {
     Blake3 {
         codeword: FieldBuffer<BiniusP, Vec<BiniusP>>,
         commitment: Commitment<SuiteDigest<Blake3HashSuite>>,
-        tree: BinaryMerkleTree<SuiteDigest<Blake3HashSuite>, GlobalAllocator>,
+        tree: Mutex<Option<BinaryMerkleTree<SuiteDigest<Blake3HashSuite>, GlobalAllocator>>>,
         log_leaf_len: usize,
     },
     Sha256 {
         codeword: FieldBuffer<BiniusP, Vec<BiniusP>>,
         commitment: Commitment<SuiteDigest<Sha256HashSuite>>,
-        tree: BinaryMerkleTree<SuiteDigest<Sha256HashSuite>, GlobalAllocator>,
+        tree: Mutex<Option<BinaryMerkleTree<SuiteDigest<Sha256HashSuite>, GlobalAllocator>>>,
         log_leaf_len: usize,
     },
 }
@@ -301,6 +304,10 @@ impl DensePcs for FriBiniusPcs {
         self.audit.clone()
     }
 
+    fn uses_prepared_witness_only(&self) -> bool {
+        true
+    }
+
     fn prepare_witness(&self, evals: &[Poly128]) -> PreparedWitness {
         let w = BiniusP::WIDTH;
         let message = if self.log_n >= BiniusP::LOG_WIDTH {
@@ -350,7 +357,7 @@ impl DensePcs for FriBiniusPcs {
                     FriCommittedInner::Blake3 {
                         codeword,
                         commitment,
-                        tree,
+                        tree: Mutex::new(Some(tree)),
                         log_leaf_len,
                     },
                     root,
@@ -365,7 +372,7 @@ impl DensePcs for FriBiniusPcs {
                     FriCommittedInner::Sha256 {
                         codeword,
                         commitment,
-                        tree,
+                        tree: Mutex::new(Some(tree)),
                         log_leaf_len,
                     },
                     root,
@@ -389,7 +396,7 @@ impl DensePcs for FriBiniusPcs {
     fn eval(
         &self,
         committed: &CommittedHandle,
-        evals: &[Poly128],
+        _evals: &[Poly128],
         prepared: &PreparedWitness,
         point: &[Poly128],
         prefix_transcript: &[u8],
@@ -403,12 +410,12 @@ impl DensePcs for FriBiniusPcs {
             .downcast_ref::<FriCommittedInner>()
             .ok_or("FRI-Binius committed handle mismatch")?;
         let point_g: Vec<Ghash128b> = point.iter().map(|&r| poly128_to_ghash(r)).collect();
-        let value_p = evaluate_multilinear_lsb(evals, point);
-        let value_g = poly128_to_ghash(value_p);
+        let value_g = binius_evaluate_mle(&prep.message, &point_g);
+        let value_p = ghash_to_poly128(value_g);
 
-        // Clone the owned witness buffer and Merkle tree outside timed `eval` because
-        // `prove_sumcheck_basefold` consumes both by value (O(1) move in a single-use prover),
-        // while `DensePcs::eval` borrows them for multi-iteration benchmarking.
+        // Clone the owned witness buffer outside timed `eval` because `prove_sumcheck_basefold`
+        // consumes it by value while multi-iteration benchmarks reuse `PreparedWitness`.
+        // The Merkle tree is moved in O(1) out of the per-commit handle (avoiding a multi-GiB clone).
         let msg_clone = prep.message.clone();
 
         let (proof_bytes, eval_ms) = match c {
@@ -418,17 +425,18 @@ impl DensePcs for FriBiniusPcs {
                 tree,
                 log_leaf_len,
             } => {
-                let tree_clone = BinaryMerkleTree {
-                    log_len: tree.log_len,
-                    inner_nodes: tree.inner_nodes.clone(),
-                };
+                let owned_tree = tree
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or("FRI-Binius Merkle tree already consumed by a prior eval")?;
                 let t0 = Instant::now();
                 let proof_bytes = run_basefold_prove::<Blake3HashSuite>(
                     &self.fri_params,
                     &self.ntt,
                     codeword,
                     commitment,
-                    tree_clone,
+                    owned_tree,
                     *log_leaf_len,
                     msg_clone,
                     &point_g,
@@ -444,17 +452,18 @@ impl DensePcs for FriBiniusPcs {
                 tree,
                 log_leaf_len,
             } => {
-                let tree_clone = BinaryMerkleTree {
-                    log_len: tree.log_len,
-                    inner_nodes: tree.inner_nodes.clone(),
-                };
+                let owned_tree = tree
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or("FRI-Binius Merkle tree already consumed by a prior eval")?;
                 let t0 = Instant::now();
                 let proof_bytes = run_basefold_prove::<Sha256HashSuite>(
                     &self.fri_params,
                     &self.ntt,
                     codeword,
                     commitment,
-                    tree_clone,
+                    owned_tree,
                     *log_leaf_len,
                     msg_clone,
                     &point_g,

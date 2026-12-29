@@ -190,13 +190,6 @@ pub fn spawn_self_worker(args: &[String], num_threads: usize) -> std::io::Result
         .env("RAYON_NUM_THREADS", num_threads.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Disable glibc's dynamic `M_MMAP_THRESHOLD` auto-raising (up to 32 MiB) in child workers so
-    // freeing multi-GiB prover buffers does not push subsequent 256-512 KiB verifier tables onto
-    // fragmented `brk` heap offsets with severe L1/L2 cache-set aliasing.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-        cmd.env("MALLOC_MMAP_THRESHOLD_", "131072");
-    }
     let mut child = cmd.spawn()?;
 
     let mut stdout_pipe = child.stdout.take().expect("piped stdout");
@@ -293,6 +286,33 @@ pub fn init_rayon_threads(threads: usize) {
         .num_threads(threads.max(1))
         .stack_size(16 << 20)
         .build_global();
+}
+
+/// Pin the calling OS thread to the first CPU in this process's affinity mask (typically CPU 0,
+/// which just ran active prover work at full boost), preventing a single-threaded verifier pool
+/// thread from waking onto a parked `1.5 GHz` core under `schedutil`.
+pub fn pin_current_thread_to_first_cpu() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut current: libc::cpu_set_t = core::mem::zeroed();
+        if libc::sched_getaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &mut current) != 0 {
+            return;
+        }
+        let max_cpus = libc::CPU_SETSIZE as usize;
+        for cpu in 0..max_cpus {
+            if libc::CPU_ISSET(cpu, &current) {
+                let mut single: libc::cpu_set_t = core::mem::zeroed();
+                libc::CPU_ZERO(&mut single);
+                libc::CPU_SET(cpu, &mut single);
+                let _ = libc::pthread_setaffinity_np(
+                    libc::pthread_self(),
+                    core::mem::size_of::<libc::cpu_set_t>(),
+                    &single,
+                );
+                break;
+            }
+        }
+    }
 }
 
 /// Run a short register-only ALU spin on the current thread so dynamic frequency governors

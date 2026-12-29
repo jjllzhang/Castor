@@ -8,11 +8,44 @@ use core::{
     slice,
 };
 
-const HUGEPAGE_THRESHOLD: usize = 32 * 1024 * 1024; // 32 MiB (avoid THP PMD lock contention on short-lived 2-16 MiB buffers)
+const HUGEPAGE_THRESHOLD: usize = 16 * 1024 * 1024; // 16 MiB (8 x 2 MiB THP; avoids glibc brk _int_memalign leak on 16 MiB codewords)
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+    fn mmap(
+        addr: *mut core::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: isize,
+    ) -> *mut core::ffi::c_void;
+    fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn alloc_mmap_hugepage(bytes: usize) -> Option<*mut u8> {
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_FAILED: *mut core::ffi::c_void = !0usize as *mut core::ffi::c_void;
+    let raw = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == MAP_FAILED || raw.is_null() {
+        return None;
+    }
+    advise_hugepage(raw.cast::<u8>(), bytes);
+    Some(raw.cast::<u8>())
 }
 
 /// Advise the Linux kernel to back the page-aligned interior of `[ptr, ptr + bytes)` with
@@ -34,6 +67,51 @@ pub(crate) fn advise_hugepage(ptr: *mut u8, bytes: usize) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (ptr, bytes);
+}
+
+/// Pre-fault backing pages of an uninitialized slice in parallel across at most 8 disjoint
+/// 2 MiB-aligned virtual address ranges, avoiding Linux THP/PMD lock contention at 16–32 threads.
+pub(crate) fn prefault_uninit_slice<T>(slice: &mut [MaybeUninit<T>]) {
+    let bytes = core::mem::size_of_val(slice);
+    if bytes < HUGEPAGE_THRESHOLD {
+        return;
+    }
+    const HUGE_PAGE: usize = 2 * 1024 * 1024;
+    const PAGE: usize = 4096;
+    let base = slice.as_mut_ptr() as usize;
+    let end_addr = base + bytes;
+    let aligned_start = base.next_multiple_of(HUGE_PAGE).min(end_addr);
+
+    let mut addr = base;
+    while addr < aligned_start {
+        unsafe {
+            core::ptr::write_volatile(addr as *mut u8, 0);
+        }
+        addr += PAGE;
+    }
+    if aligned_start >= end_addr {
+        return;
+    }
+
+    let rem = end_addr - aligned_start;
+    let num_hp = rem.div_ceil(HUGE_PAGE);
+    let num_threads = p3_maybe_rayon::prelude::current_num_threads().clamp(1, 8);
+    let hp_per_chunk = num_hp.div_ceil(num_threads).max(1);
+    let chunk_bytes = hp_per_chunk * HUGE_PAGE;
+    let num_chunks = rem.div_ceil(chunk_bytes);
+
+    use p3_maybe_rayon::prelude::*;
+    (0..num_chunks).into_par_iter().for_each(|cid| {
+        let start = aligned_start + cid * chunk_bytes;
+        let stop = (start + chunk_bytes).min(end_addr);
+        let mut p = start;
+        while p < stop {
+            unsafe {
+                core::ptr::write_volatile(p as *mut u8, 0);
+            }
+            p += PAGE;
+        }
+    });
 }
 
 /// Allocate a `Vec<MaybeUninit<T>>` of length `len` whose backing memory has been advised with
@@ -105,14 +183,18 @@ pub(crate) unsafe fn slice_as_uninit_mut<T>(s: &mut [T]) -> &mut [MaybeUninit<T>
     unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<MaybeUninit<T>>(), s.len()) }
 }
 
-/// 64-byte (or 4096-byte for `>= 32 MiB`) aligned heap buffer backed by `MADV_HUGEPAGE` on Linux.
+/// 64-byte (or page-aligned anonymous `mmap` + `MADV_HUGEPAGE` for `>= 16 MiB` on Linux) aligned
+/// heap buffer for large PCS codewords, Merkle arenas, and AVX-512 scratch buffers.
 ///
-/// Guarantees 64-byte alignment of the base pointer so AVX-512 non-temporal streaming stores
-/// (`_mm512_stream_si512`) can scatter cache-line-multiple blocks with zero Read-For-Ownership.
+/// Large buffers (`>= 16 MiB`) bypass glibc's dynamic `brk` threshold via direct anonymous `mmap`
+/// and `MADV_HUGEPAGE` on Linux, guaranteeing page/64-byte alignment, 2 MiB THP backing, immediate
+/// OS reclamation on `Drop`, and zero `_int_memalign` `brk` fragmentation. Smaller buffers use
+/// 64-byte alignment for split-free AVX-512 loads/stores.
 pub struct AlignedBuf<T> {
     ptr: NonNull<T>,
     len: usize,
     align: usize,
+    via_mmap: bool,
 }
 
 // SAFETY: `AlignedBuf<T>` owns its allocation exclusively, like `Vec<T>`.
@@ -120,8 +202,7 @@ unsafe impl<T: Send> Send for AlignedBuf<T> {}
 unsafe impl<T: Sync> Sync for AlignedBuf<T> {}
 
 impl AlignedBuf<crate::algebra::fields::Poly128> {
-    /// Allocate a zero-initialized 64-byte (or 4096-byte for `>= 32 MiB`) aligned `Poly128` buffer.
-    /// Guarantees cache-line alignment for AVX-512 loads/stores without split-line penalties.
+    /// Allocate a zero-initialized 64-byte (or page-aligned `mmap` for `>= 16 MiB`) `Poly128` buffer.
     pub(crate) fn new_zeroed(len: usize) -> Self {
         type T = crate::algebra::fields::Poly128;
         if len == 0 {
@@ -129,11 +210,26 @@ impl AlignedBuf<crate::algebra::fields::Poly128> {
                 ptr: NonNull::dangling(),
                 len: 0,
                 align: align_of::<T>().max(64),
+                via_mmap: false,
             };
         }
         let bytes = len
             .checked_mul(size_of::<T>())
             .expect("AlignedBuf allocation size overflow");
+        #[cfg(target_os = "linux")]
+        if bytes >= HUGEPAGE_THRESHOLD
+            && let Some(raw) = unsafe { alloc_mmap_hugepage(bytes) }
+        {
+            // Anonymous `mmap` pages are guaranteed zero-initialized by the OS kernel.
+            #[allow(clippy::cast_ptr_alignment)]
+            let ptr = NonNull::new(raw.cast::<T>()).expect("non-null mmap");
+            return Self {
+                ptr,
+                len,
+                align: 4096.max(align_of::<T>()),
+                via_mmap: true,
+            };
+        }
         let align = if bytes >= HUGEPAGE_THRESHOLD {
             4096.max(align_of::<T>())
         } else {
@@ -147,23 +243,42 @@ impl AlignedBuf<crate::algebra::fields::Poly128> {
             std::alloc::handle_alloc_error(layout);
         };
         advise_hugepage(raw, bytes);
-        Self { ptr, len, align }
+        Self {
+            ptr,
+            len,
+            align,
+            via_mmap: false,
+        }
     }
 }
 
 impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
-    /// Allocate an uninitialized aligned buffer of `len` elements with `MADV_HUGEPAGE`.
+    /// Allocate an uninitialized aligned buffer of `len` elements with `MADV_HUGEPAGE` for `>= 16 MiB`.
     pub(crate) fn new_uninit(len: usize) -> Self {
         if len == 0 || size_of::<T>() == 0 {
             return Self {
                 ptr: NonNull::dangling(),
                 len,
                 align: align_of::<T>().max(64),
+                via_mmap: false,
             };
         }
         let bytes = len
             .checked_mul(size_of::<T>())
             .expect("AlignedBuf allocation size overflow");
+        #[cfg(target_os = "linux")]
+        if bytes >= HUGEPAGE_THRESHOLD
+            && let Some(raw) = unsafe { alloc_mmap_hugepage(bytes) }
+        {
+            #[allow(clippy::cast_ptr_alignment)]
+            let ptr = NonNull::new(raw.cast::<MaybeUninit<T>>()).expect("non-null mmap");
+            return Self {
+                ptr,
+                len,
+                align: 4096.max(align_of::<T>()),
+                via_mmap: true,
+            };
+        }
         let align = if bytes >= HUGEPAGE_THRESHOLD {
             4096.max(align_of::<T>())
         } else {
@@ -175,56 +290,18 @@ impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
             std::alloc::handle_alloc_error(layout);
         };
         advise_hugepage(raw, bytes);
-        Self { ptr, len, align }
+        Self {
+            ptr,
+            len,
+            align,
+            via_mmap: false,
+        }
     }
 
     /// Pre-fault backing pages in parallel across disjoint 2 MiB-aligned virtual address ranges
     /// so subsequent strided multi-threaded scatter passes never collide on the same PMD/THP lock.
-    #[allow(clippy::needless_pass_by_ref_mut)] // Takes `&mut self` to enforce exclusive write access.
     pub(crate) fn prefault_parallel(&mut self) {
-        let bytes = self.len.saturating_mul(size_of::<T>());
-        if bytes < HUGEPAGE_THRESHOLD {
-            return;
-        }
-        const HUGE_PAGE: usize = 2 * 1024 * 1024;
-        const PAGE: usize = 4096;
-        let base = self.ptr.as_ptr() as usize;
-        let end_addr = base + bytes;
-        let aligned_start = base.next_multiple_of(HUGE_PAGE).min(end_addr);
-
-        // Fault any unaligned leading partial 2 MiB page on the caller thread.
-        let mut addr = base;
-        while addr < aligned_start {
-            unsafe {
-                core::ptr::write_volatile(addr as *mut u8, 0);
-            }
-            addr += PAGE;
-        }
-        if aligned_start >= end_addr {
-            return;
-        }
-
-        let rem = end_addr - aligned_start;
-        let num_hp = rem.div_ceil(HUGE_PAGE);
-        // Cap concurrent page-faulting workers to 8 so high core counts do not contend on
-        // Linux's per-node page-allocator / THP zero-page locks.
-        let num_threads = p3_maybe_rayon::prelude::current_num_threads().clamp(1, 8);
-        let hp_per_chunk = num_hp.div_ceil(num_threads).max(1);
-        let chunk_bytes = hp_per_chunk * HUGE_PAGE;
-        let num_chunks = rem.div_ceil(chunk_bytes);
-
-        use p3_maybe_rayon::prelude::*;
-        (0..num_chunks).into_par_iter().for_each(|cid| {
-            let start = aligned_start + cid * chunk_bytes;
-            let stop = (start + chunk_bytes).min(end_addr);
-            let mut p = start;
-            while p < stop {
-                unsafe {
-                    core::ptr::write_volatile(p as *mut u8, 0);
-                }
-                p += PAGE;
-            }
-        });
+        prefault_uninit_slice(self);
     }
 
     /// Convert this buffer into an initialized `AlignedBuf<T>` with zero copying.
@@ -238,6 +315,7 @@ impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
             ptr: me.ptr.cast::<T>(),
             len: me.len,
             align: me.align,
+            via_mmap: me.via_mmap,
         }
     }
 }
@@ -269,6 +347,13 @@ impl<T> Drop for AlignedBuf<T> {
     fn drop(&mut self) {
         if self.len > 0 && size_of::<T>() > 0 {
             let bytes = self.len * size_of::<T>();
+            #[cfg(target_os = "linux")]
+            if self.via_mmap {
+                unsafe {
+                    let _ = munmap(self.ptr.as_ptr().cast::<core::ffi::c_void>(), bytes);
+                }
+                return;
+            }
             let layout = Layout::from_size_align(bytes, self.align).unwrap();
             unsafe {
                 std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), layout);

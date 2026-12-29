@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use castor_bench::{
     common::{
         HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices,
-        parse_usize_list, self_peak_rss_mib, sibling_csv_path, spawn_self_worker,
-        stabilize_current_cpu_clock, stabilize_rayon_pool_clocks,
+        parse_usize_list, pin_current_thread_to_first_cpu, self_peak_rss_mib, sibling_csv_path,
+        spawn_self_worker, stabilize_current_cpu_clock, stabilize_rayon_pool_clocks,
     },
     flock_snark::{
         FlockHashCircuit, HashBatchInputs, HashWorkload, measure_native_1t_samples,
@@ -272,6 +272,7 @@ fn run_snark_worker(args: &Args) {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .stack_size(16 << 20)
+                .start_handler(|_| pin_current_thread_to_first_cpu())
                 .build()
                 .expect("1T verify pool"),
         )
@@ -282,11 +283,11 @@ fn run_snark_worker(args: &Args) {
     let run_verify = |proof: &_| {
         if let Some(pool) = &verify_pool {
             pool.install(|| {
-                stabilize_current_cpu_clock(35);
+                stabilize_current_cpu_clock(100);
                 verify_flock_snark(&circuit, pcs.as_ref(), proof, args.hash).expect("verify")
             })
         } else {
-            stabilize_current_cpu_clock(15);
+            stabilize_current_cpu_clock(25);
             verify_flock_snark(&circuit, pcs.as_ref(), proof, args.hash).expect("verify")
         }
     };

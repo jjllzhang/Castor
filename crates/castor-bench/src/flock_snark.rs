@@ -33,6 +33,7 @@ use flock_core::{
     },
     pcs::ring_switch::build_claim_weights,
     r1cs::{BlockR1cs, WitnessLayout},
+    scratch::{give_f128, give_u8},
     zerocheck::{
         ZerocheckGrinding, ZerocheckProof,
         prove_packed_padded_capture_s_hat_v_c_with_grinding as zerocheck_prove,
@@ -493,8 +494,8 @@ pub fn prove_flock_snark(
         &mut ch,
     );
     let zerocheck_ms = t_zc.elapsed().as_secs_f64() * 1e3;
-    drop(a_packed_f128);
-    drop(b_packed_f128);
+    give_f128(a_packed_f128);
+    give_f128(b_packed_f128);
 
     // 4. Flock CSC Lincheck (0-bit PoW).
     let t_lc = Instant::now();
@@ -512,7 +513,7 @@ pub fn prove_flock_snark(
         &mut ch,
     );
     let lincheck_ms = t_lc.elapsed().as_secs_f64() * 1e3;
-    drop(z_lincheck);
+    give_u8(z_lincheck);
 
     let frontend_digest = sample_frontend_digest(&mut ch);
 
@@ -548,6 +549,7 @@ pub fn prove_flock_snark(
     // 6. Single dense PCS Eval on `(reduced_point, reduced_value)` bound to `rs_end_digest`.
     let (eval_val, pcs_proof, pcs_eval_ms, _) =
         pcs.eval(&commitment, z_poly, &prep, &reduced_point, &rs_end_digest)?;
+    give_f128(z_packed);
     if eval_val != reduced_value {
         return Err(format!(
             "Ring-Switching reduced value {:?} != dense PCS eval {:?}",

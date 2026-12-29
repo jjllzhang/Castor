@@ -12,24 +12,36 @@ use crate::{
 /// (first variable in the low bit), accelerated with AVX-512 and Rayon for large tables.
 pub(crate) fn eq_table(point: &[F]) -> Vec<F> {
     let total = 1usize << point.len();
-    let mut weights = F::zero_vec(total);
-    weights[0] = F::ONE;
+    let mut weights_u = huge_uninit_vec::<F>(total);
+    weights_u[0].write(F::ONE);
     for (axis, &coordinate) in point.iter().enumerate() {
         let width = 1usize << axis;
-        let (low, high) = weights[..2 * width].split_at_mut(width);
+        let (low_u, high_u) = weights_u[..2 * width].split_at_mut(width);
+        // SAFETY: `low_u[..width]` was fully initialized in previous iterations (`axis = 0` wrote
+        // index 0, and each iteration writes `high_u[..width]`).
+        let low = unsafe {
+            core::slice::from_raw_parts_mut(low_u.as_mut_ptr().cast::<F>(), width)
+        };
         if width >= 16384 {
             low.par_chunks_mut(4096)
-                .zip(high.par_chunks_mut(4096))
-                .for_each(|(lo, hi)| eq_expand_slice(lo, hi, coordinate));
+                .zip(high_u.par_chunks_mut(4096))
+                .for_each(|(lo, hi)| eq_expand_slice_uninit(lo, hi, coordinate));
         } else {
-            eq_expand_slice(low, high, coordinate);
+            eq_expand_slice_uninit(low, high_u, coordinate);
         }
     }
-    weights
+    // SAFETY: All `1 << point.len()` slots have been written.
+    unsafe { assume_init_vec(weights_u) }
 }
 
 #[inline]
 fn eq_expand_slice(low: &mut [F], high: &mut [F], coord: F) {
+    // SAFETY: `eq_expand_slice_uninit` writes every element of `high` with an initialized `F`.
+    eq_expand_slice_uninit(low, unsafe { crate::buffer::slice_as_uninit_mut(high) }, coord);
+}
+
+#[inline]
+fn eq_expand_slice_uninit(low: &mut [F], high: &mut [core::mem::MaybeUninit<F>], coord: F) {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -49,13 +61,14 @@ fn eq_expand_slice(low: &mut [F], high: &mut [F], coord: F) {
             for (lo, hi) in lo_c.iter_mut().zip(hi_c) {
                 let lv = load_128x4(lo.as_ptr());
                 let hv = mul_128x4_prepped(lv, right, right_sum);
-                store_128x4(hi.as_mut_ptr(), hv);
+                store_128x4(hi.as_mut_ptr().cast::<F>(), hv);
                 store_128x4(lo.as_mut_ptr(), _mm512_xor_si512(lv, hv));
             }
         }
         for (lo, hi) in lo_t.iter_mut().zip(hi_t) {
-            *hi = *lo * coord;
-            *lo += *hi;
+            let hv = *lo * coord;
+            hi.write(hv);
+            *lo += hv;
         }
     }
     #[cfg(not(all(
@@ -64,8 +77,9 @@ fn eq_expand_slice(low: &mut [F], high: &mut [F], coord: F) {
         target_feature = "vpclmulqdq"
     )))]
     for (lo, hi) in low.iter_mut().zip(high) {
-        *hi = *lo * coord;
-        *lo += *hi;
+        let hv = *lo * coord;
+        hi.write(hv);
+        *lo += hv;
     }
 }
 

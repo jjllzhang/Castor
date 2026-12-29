@@ -390,8 +390,8 @@ impl QaEncoder {
         let block_elems = cols * rows;
         let total_parity_elems = parity_blocks * block_elems;
 
-        let use_nt_work = block_elems * Poly128::NUM_BYTES >= 16 * 1024 * 1024;
-        let use_nt_parity = total_parity_elems * Poly128::NUM_BYTES >= 16 * 1024 * 1024;
+        let use_nt_work = block_elems * Poly128::NUM_BYTES >= 32 * 1024 * 1024;
+        let use_nt_parity = total_parity_elems * Poly128::NUM_BYTES >= 32 * 1024 * 1024;
         let mut work = AlignedBuf::<MaybeUninit<Poly128>>::new_uninit(block_elems);
         let mut parity = AlignedBuf::<MaybeUninit<Poly128>>::new_uninit(total_parity_elems);
         work.prefault_parallel();
@@ -486,8 +486,8 @@ impl QaEncoder {
         let sub_elems = subtree_size * rows;
         let level_keys = MerkleTree::<H>::derive_level_keys(domain, subtree_log);
 
-        let use_nt_work = block_elems * Poly128::NUM_BYTES >= 16 * 1024 * 1024;
-        let use_nt_parity = total_parity_elems * Poly128::NUM_BYTES >= 16 * 1024 * 1024;
+        let use_nt_work = block_elems * Poly128::NUM_BYTES >= 32 * 1024 * 1024;
+        let use_nt_parity = total_parity_elems * Poly128::NUM_BYTES >= 32 * 1024 * 1024;
         let mut work = AlignedBuf::<MaybeUninit<Poly128>>::new_uninit(block_elems);
         let mut parity = AlignedBuf::<MaybeUninit<Poly128>>::new_uninit(total_parity_elems);
         work.prefault_parallel();
