@@ -540,10 +540,8 @@ pub(crate) fn transpose_128x128(elems: &mut [F; PACKING_DEGREE]) {
 /// sub-blocks (16 ZMM accumulators per 64-bit half, zero SWAR transpose / LUT overhead), with a
 /// portable Method-of-Four-Russians fallback on non-AVX-512 targets.
 fn fold_bit_slices_m4r(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_DEGREE]> {
-    let n = packed.len();
-
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    if n >= 8 {
+    if packed.len() >= 8 {
         return fold_bit_slices_avx512(packed, eq_tables);
     }
 
@@ -603,22 +601,102 @@ fn fold_bit_slices_avx512(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_D
                         let v = _mm512_broadcast_i32x4(core::mem::transmute::<u128, __m128i>(
                             (*eq.get_unchecked(w)).to_repr(),
                         ));
-                        a0 = _mm512_mask_xor_epi64(a0, *NIB_TO_MASK8.get_unchecked((lo & 0xF) as usize), a0, v);
-                        a1 = _mm512_mask_xor_epi64(a1, *NIB_TO_MASK8.get_unchecked(((lo >> 4) & 0xF) as usize), a1, v);
-                        a2 = _mm512_mask_xor_epi64(a2, *NIB_TO_MASK8.get_unchecked(((lo >> 8) & 0xF) as usize), a2, v);
-                        a3 = _mm512_mask_xor_epi64(a3, *NIB_TO_MASK8.get_unchecked(((lo >> 12) & 0xF) as usize), a3, v);
-                        a4 = _mm512_mask_xor_epi64(a4, *NIB_TO_MASK8.get_unchecked(((lo >> 16) & 0xF) as usize), a4, v);
-                        a5 = _mm512_mask_xor_epi64(a5, *NIB_TO_MASK8.get_unchecked(((lo >> 20) & 0xF) as usize), a5, v);
-                        a6 = _mm512_mask_xor_epi64(a6, *NIB_TO_MASK8.get_unchecked(((lo >> 24) & 0xF) as usize), a6, v);
-                        a7 = _mm512_mask_xor_epi64(a7, *NIB_TO_MASK8.get_unchecked(((lo >> 28) & 0xF) as usize), a7, v);
-                        a8 = _mm512_mask_xor_epi64(a8, *NIB_TO_MASK8.get_unchecked(((lo >> 32) & 0xF) as usize), a8, v);
-                        a9 = _mm512_mask_xor_epi64(a9, *NIB_TO_MASK8.get_unchecked(((lo >> 36) & 0xF) as usize), a9, v);
-                        a10 = _mm512_mask_xor_epi64(a10, *NIB_TO_MASK8.get_unchecked(((lo >> 40) & 0xF) as usize), a10, v);
-                        a11 = _mm512_mask_xor_epi64(a11, *NIB_TO_MASK8.get_unchecked(((lo >> 44) & 0xF) as usize), a11, v);
-                        a12 = _mm512_mask_xor_epi64(a12, *NIB_TO_MASK8.get_unchecked(((lo >> 48) & 0xF) as usize), a12, v);
-                        a13 = _mm512_mask_xor_epi64(a13, *NIB_TO_MASK8.get_unchecked(((lo >> 52) & 0xF) as usize), a13, v);
-                        a14 = _mm512_mask_xor_epi64(a14, *NIB_TO_MASK8.get_unchecked(((lo >> 56) & 0xF) as usize), a14, v);
-                        a15 = _mm512_mask_xor_epi64(a15, *NIB_TO_MASK8.get_unchecked((lo >> 60) as usize), a15, v);
+                        a0 = _mm512_mask_xor_epi64(
+                            a0,
+                            *NIB_TO_MASK8.get_unchecked((lo & 0xF) as usize),
+                            a0,
+                            v,
+                        );
+                        a1 = _mm512_mask_xor_epi64(
+                            a1,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 4) & 0xF) as usize),
+                            a1,
+                            v,
+                        );
+                        a2 = _mm512_mask_xor_epi64(
+                            a2,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 8) & 0xF) as usize),
+                            a2,
+                            v,
+                        );
+                        a3 = _mm512_mask_xor_epi64(
+                            a3,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 12) & 0xF) as usize),
+                            a3,
+                            v,
+                        );
+                        a4 = _mm512_mask_xor_epi64(
+                            a4,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 16) & 0xF) as usize),
+                            a4,
+                            v,
+                        );
+                        a5 = _mm512_mask_xor_epi64(
+                            a5,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 20) & 0xF) as usize),
+                            a5,
+                            v,
+                        );
+                        a6 = _mm512_mask_xor_epi64(
+                            a6,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 24) & 0xF) as usize),
+                            a6,
+                            v,
+                        );
+                        a7 = _mm512_mask_xor_epi64(
+                            a7,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 28) & 0xF) as usize),
+                            a7,
+                            v,
+                        );
+                        a8 = _mm512_mask_xor_epi64(
+                            a8,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 32) & 0xF) as usize),
+                            a8,
+                            v,
+                        );
+                        a9 = _mm512_mask_xor_epi64(
+                            a9,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 36) & 0xF) as usize),
+                            a9,
+                            v,
+                        );
+                        a10 = _mm512_mask_xor_epi64(
+                            a10,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 40) & 0xF) as usize),
+                            a10,
+                            v,
+                        );
+                        a11 = _mm512_mask_xor_epi64(
+                            a11,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 44) & 0xF) as usize),
+                            a11,
+                            v,
+                        );
+                        a12 = _mm512_mask_xor_epi64(
+                            a12,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 48) & 0xF) as usize),
+                            a12,
+                            v,
+                        );
+                        a13 = _mm512_mask_xor_epi64(
+                            a13,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 52) & 0xF) as usize),
+                            a13,
+                            v,
+                        );
+                        a14 = _mm512_mask_xor_epi64(
+                            a14,
+                            *NIB_TO_MASK8.get_unchecked(((lo >> 56) & 0xF) as usize),
+                            a14,
+                            v,
+                        );
+                        a15 = _mm512_mask_xor_epi64(
+                            a15,
+                            *NIB_TO_MASK8.get_unchecked((lo >> 60) as usize),
+                            a15,
+                            v,
+                        );
                     }
 
                     _mm512_storeu_si512(acc_ptr.add(0).cast(), a0);
@@ -664,22 +742,102 @@ fn fold_bit_slices_avx512(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKING_D
                         let v = _mm512_broadcast_i32x4(core::mem::transmute::<u128, __m128i>(
                             (*eq.get_unchecked(w)).to_repr(),
                         ));
-                        b0 = _mm512_mask_xor_epi64(b0, *NIB_TO_MASK8.get_unchecked((hi & 0xF) as usize), b0, v);
-                        b1 = _mm512_mask_xor_epi64(b1, *NIB_TO_MASK8.get_unchecked(((hi >> 4) & 0xF) as usize), b1, v);
-                        b2 = _mm512_mask_xor_epi64(b2, *NIB_TO_MASK8.get_unchecked(((hi >> 8) & 0xF) as usize), b2, v);
-                        b3 = _mm512_mask_xor_epi64(b3, *NIB_TO_MASK8.get_unchecked(((hi >> 12) & 0xF) as usize), b3, v);
-                        b4 = _mm512_mask_xor_epi64(b4, *NIB_TO_MASK8.get_unchecked(((hi >> 16) & 0xF) as usize), b4, v);
-                        b5 = _mm512_mask_xor_epi64(b5, *NIB_TO_MASK8.get_unchecked(((hi >> 20) & 0xF) as usize), b5, v);
-                        b6 = _mm512_mask_xor_epi64(b6, *NIB_TO_MASK8.get_unchecked(((hi >> 24) & 0xF) as usize), b6, v);
-                        b7 = _mm512_mask_xor_epi64(b7, *NIB_TO_MASK8.get_unchecked(((hi >> 28) & 0xF) as usize), b7, v);
-                        b8 = _mm512_mask_xor_epi64(b8, *NIB_TO_MASK8.get_unchecked(((hi >> 32) & 0xF) as usize), b8, v);
-                        b9 = _mm512_mask_xor_epi64(b9, *NIB_TO_MASK8.get_unchecked(((hi >> 36) & 0xF) as usize), b9, v);
-                        b10 = _mm512_mask_xor_epi64(b10, *NIB_TO_MASK8.get_unchecked(((hi >> 40) & 0xF) as usize), b10, v);
-                        b11 = _mm512_mask_xor_epi64(b11, *NIB_TO_MASK8.get_unchecked(((hi >> 44) & 0xF) as usize), b11, v);
-                        b12 = _mm512_mask_xor_epi64(b12, *NIB_TO_MASK8.get_unchecked(((hi >> 48) & 0xF) as usize), b12, v);
-                        b13 = _mm512_mask_xor_epi64(b13, *NIB_TO_MASK8.get_unchecked(((hi >> 52) & 0xF) as usize), b13, v);
-                        b14 = _mm512_mask_xor_epi64(b14, *NIB_TO_MASK8.get_unchecked(((hi >> 56) & 0xF) as usize), b14, v);
-                        b15 = _mm512_mask_xor_epi64(b15, *NIB_TO_MASK8.get_unchecked((hi >> 60) as usize), b15, v);
+                        b0 = _mm512_mask_xor_epi64(
+                            b0,
+                            *NIB_TO_MASK8.get_unchecked((hi & 0xF) as usize),
+                            b0,
+                            v,
+                        );
+                        b1 = _mm512_mask_xor_epi64(
+                            b1,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 4) & 0xF) as usize),
+                            b1,
+                            v,
+                        );
+                        b2 = _mm512_mask_xor_epi64(
+                            b2,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 8) & 0xF) as usize),
+                            b2,
+                            v,
+                        );
+                        b3 = _mm512_mask_xor_epi64(
+                            b3,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 12) & 0xF) as usize),
+                            b3,
+                            v,
+                        );
+                        b4 = _mm512_mask_xor_epi64(
+                            b4,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 16) & 0xF) as usize),
+                            b4,
+                            v,
+                        );
+                        b5 = _mm512_mask_xor_epi64(
+                            b5,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 20) & 0xF) as usize),
+                            b5,
+                            v,
+                        );
+                        b6 = _mm512_mask_xor_epi64(
+                            b6,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 24) & 0xF) as usize),
+                            b6,
+                            v,
+                        );
+                        b7 = _mm512_mask_xor_epi64(
+                            b7,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 28) & 0xF) as usize),
+                            b7,
+                            v,
+                        );
+                        b8 = _mm512_mask_xor_epi64(
+                            b8,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 32) & 0xF) as usize),
+                            b8,
+                            v,
+                        );
+                        b9 = _mm512_mask_xor_epi64(
+                            b9,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 36) & 0xF) as usize),
+                            b9,
+                            v,
+                        );
+                        b10 = _mm512_mask_xor_epi64(
+                            b10,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 40) & 0xF) as usize),
+                            b10,
+                            v,
+                        );
+                        b11 = _mm512_mask_xor_epi64(
+                            b11,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 44) & 0xF) as usize),
+                            b11,
+                            v,
+                        );
+                        b12 = _mm512_mask_xor_epi64(
+                            b12,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 48) & 0xF) as usize),
+                            b12,
+                            v,
+                        );
+                        b13 = _mm512_mask_xor_epi64(
+                            b13,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 52) & 0xF) as usize),
+                            b13,
+                            v,
+                        );
+                        b14 = _mm512_mask_xor_epi64(
+                            b14,
+                            *NIB_TO_MASK8.get_unchecked(((hi >> 56) & 0xF) as usize),
+                            b14,
+                            v,
+                        );
+                        b15 = _mm512_mask_xor_epi64(
+                            b15,
+                            *NIB_TO_MASK8.get_unchecked((hi >> 60) as usize),
+                            b15,
+                            v,
+                        );
                     }
 
                     _mm512_storeu_si512(acc_ptr.add(64).cast(), b0);
@@ -858,7 +1016,6 @@ fn fold_bit_slices_m4r_scalar(packed: &[F], eq_tables: &[&[F]]) -> Vec<[F; PACKI
 /// `F_2`-linear map across 8 elements at once directly in ZMM registers (zero L1/L2 gather tables),
 /// with a portable 16-byte LUT fallback on non-GFNI targets.
 fn build_combined_a_table(eq_tables: &[&[F]], eq_xi: &[F], gammas: &[F]) -> Vec<F> {
-    let n = eq_tables[0].len();
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -866,7 +1023,7 @@ fn build_combined_a_table(eq_tables: &[&[F]], eq_xi: &[F], gammas: &[F]) -> Vec<
         target_feature = "avx512vbmi",
         target_feature = "gfni"
     ))]
-    if n >= 8 {
+    if eq_tables[0].len() >= 8 {
         return build_combined_a_table_gfni(eq_tables, eq_xi, gammas);
     }
 
@@ -991,14 +1148,10 @@ fn build_combined_a_table_gfni(eq_tables: &[&[F]], eq_xi: &[F], gammas: &[F]) ->
 
                     for c in 0..8 {
                         let x = _mm512_permutexvar_epi64(bcast[c], in_lo);
-                        acc_lo = _mm512_xor_si512(
-                            acc_lo,
-                            _mm512_gf2p8affine_epi64_epi8::<0>(x, zlo[c]),
-                        );
-                        acc_hi = _mm512_xor_si512(
-                            acc_hi,
-                            _mm512_gf2p8affine_epi64_epi8::<0>(x, zhi[c]),
-                        );
+                        acc_lo =
+                            _mm512_xor_si512(acc_lo, _mm512_gf2p8affine_epi64_epi8::<0>(x, zlo[c]));
+                        acc_hi =
+                            _mm512_xor_si512(acc_hi, _mm512_gf2p8affine_epi64_epi8::<0>(x, zhi[c]));
                     }
                     for c in 0..8 {
                         let x = _mm512_permutexvar_epi64(bcast[c], in_hi);
@@ -1302,6 +1455,7 @@ fn quad_sumcheck_fold_and_measure(a: &[F], g: &[F], r: F) -> (Vec<F>, Vec<F>, [F
         [c0, c2]
     };
 
+    #[cfg(feature = "parallel")]
     let msg = if half >= 16384 {
         next_a_u
             .par_chunks_mut(2048)
@@ -1313,6 +1467,8 @@ fn quad_sumcheck_fold_and_measure(a: &[F], g: &[F], r: F) -> (Vec<F>, Vec<F>, [F
     } else {
         process_chunk((&mut next_a_u, &mut next_g_u, a, g))
     };
+    #[cfg(not(feature = "parallel"))]
+    let msg = process_chunk((&mut next_a_u, &mut next_g_u, a, g));
 
     // SAFETY: Every slot of `next_a_u` and `next_g_u` was initialized above.
     unsafe { (assume_init_vec(next_a_u), assume_init_vec(next_g_u), msg) }
@@ -1367,7 +1523,13 @@ mod tests {
             packed.push(F::random(&mut rng));
         }
         let eq0: Vec<F> = (0..1024)
-            .map(|i| if i < 128 { F::basis_power(i) } else { F::random(&mut rng) })
+            .map(|i| {
+                if i < 128 {
+                    F::basis_power(i)
+                } else {
+                    F::random(&mut rng)
+                }
+            })
             .collect();
         let eq1: Vec<F> = (0..1024).map(|_| F::random(&mut rng)).collect();
         let eq_refs = [eq0.as_slice(), eq1.as_slice()];

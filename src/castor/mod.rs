@@ -17,8 +17,8 @@ mod tests;
 mod verifier;
 
 pub use commit::{
-    CastorCommitment, CommitmentData, DetachedCommitmentData, JointCommitment,
-    JointCommitmentData, OpenAux,
+    CastorCommitment, CommitmentData, DetachedCommitmentData, JointCommitment, JointCommitmentData,
+    OpenAux,
 };
 use commit::{Code, ColumnVerifier};
 pub use params::{

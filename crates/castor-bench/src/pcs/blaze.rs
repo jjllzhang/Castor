@@ -90,8 +90,9 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
             setup_failure_bits: None,
             commit_ood_bits: None,
             commit_binding_list_size: "N/A".to_string(),
-            soundness_regime: "RAA UDR (delta/2 = 0.095) + HyperPlonk perm + binary BaseFold (rate 1/2 UDR)"
-                .to_string(),
+            soundness_regime:
+                "RAA UDR (delta/2 = 0.095) + HyperPlonk perm + binary BaseFold (rate 1/2 UDR)"
+                    .to_string(),
             query_counts: vec![],
             notes: String::new(),
         };
@@ -536,13 +537,13 @@ fn prove_perm_zerocheck<H: HashSpec>(
                         lin0 += b_even * v[2 * i] + b_odd * v[half + 2 * i];
                         lin1 += b_even * v[2 * i + 1] + b_odd * v[half + 2 * i + 1];
 
-                        let fe0 = f[4 * i];
-                        let dfe = fe0 + f[4 * i + 2];
-                        let fo0 = f[4 * i + 1];
-                        let dfo = fo0 + f[4 * i + 3];
-                        p0 += b_even * (fe0 * fo0);
-                        p1 += b_even * (fe0 * dfo + dfe * fo0);
-                        p2 += b_even * (dfe * dfo);
+                        let f_ev0 = f[4 * i];
+                        let d_fev = f_ev0 + f[4 * i + 2];
+                        let f_od0 = f[4 * i + 1];
+                        let d_fod = f_od0 + f[4 * i + 3];
+                        p0 += b_even * (f_ev0 * f_od0);
+                        p1 += b_even * (f_ev0 * d_fod + d_fev * f_od0);
+                        p2 += b_even * (d_fev * d_fod);
 
                         let ve0 = v[4 * i];
                         let dve = ve0 + v[4 * i + 2];
@@ -583,13 +584,13 @@ fn prove_perm_zerocheck<H: HashSpec>(
                 lin0 += b_even * v[2 * i] + b_odd * v[half + 2 * i];
                 lin1 += b_even * v[2 * i + 1] + b_odd * v[half + 2 * i + 1];
 
-                let fe0 = f[4 * i];
-                let dfe = fe0 + f[4 * i + 2];
-                let fo0 = f[4 * i + 1];
-                let dfo = fo0 + f[4 * i + 3];
-                p0 += b_even * (fe0 * fo0);
-                p1 += b_even * (fe0 * dfo + dfe * fo0);
-                p2 += b_even * (dfe * dfo);
+                let f_ev0 = f[4 * i];
+                let d_fev = f_ev0 + f[4 * i + 2];
+                let f_od0 = f[4 * i + 1];
+                let d_fod = f_od0 + f[4 * i + 3];
+                p0 += b_even * (f_ev0 * f_od0);
+                p1 += b_even * (f_ev0 * d_fod + d_fev * f_od0);
+                p2 += b_even * (d_fev * d_fod);
 
                 let ve0 = v[4 * i];
                 let dve = ve0 + v[4 * i + 2];
@@ -714,13 +715,13 @@ fn prove_perm_zerocheck<H: HashSpec>(
                             let b_even = betas[2 * k];
                             let b_odd = betas[2 * k + 1];
 
-                            let fe0 = f_ev[k][2 * i];
-                            let dfe = fe0 + f_ev[k][2 * i + 1];
-                            let fo0 = f_od[k][2 * i];
-                            let dfo = fo0 + f_od[k][2 * i + 1];
-                            p0 += b_even * (fe0 * fo0);
-                            p1 += b_even * (fe0 * dfo + dfe * fo0);
-                            p2 += b_even * (dfe * dfo);
+                            let f_ev0 = f_ev[k][2 * i];
+                            let d_fev = f_ev0 + f_ev[k][2 * i + 1];
+                            let f_od0 = f_od[k][2 * i];
+                            let d_fod = f_od0 + f_od[k][2 * i + 1];
+                            p0 += b_even * (f_ev0 * f_od0);
+                            p1 += b_even * (f_ev0 * d_fod + d_fev * f_od0);
+                            p2 += b_even * (d_fev * d_fod);
 
                             let ve0 = v_ev[k][2 * i];
                             let dve = ve0 + v_ev[k][2 * i + 1];
@@ -756,13 +757,13 @@ fn prove_perm_zerocheck<H: HashSpec>(
                     let b_even = betas[2 * k];
                     let b_odd = betas[2 * k + 1];
 
-                    let fe0 = f_ev[k][2 * i];
-                    let dfe = fe0 + f_ev[k][2 * i + 1];
-                    let fo0 = f_od[k][2 * i];
-                    let dfo = fo0 + f_od[k][2 * i + 1];
-                    p0 += b_even * (fe0 * fo0);
-                    p1 += b_even * (fe0 * dfo + dfe * fo0);
-                    p2 += b_even * (dfe * dfo);
+                    let f_ev0 = f_ev[k][2 * i];
+                    let d_fev = f_ev0 + f_ev[k][2 * i + 1];
+                    let f_od0 = f_od[k][2 * i];
+                    let d_fod = f_od0 + f_od[k][2 * i + 1];
+                    p0 += b_even * (f_ev0 * f_od0);
+                    p1 += b_even * (f_ev0 * d_fod + d_fev * f_od0);
+                    p2 += b_even * (d_fev * d_fod);
 
                     let ve0 = v_ev[k][2 * i];
                     let dve = ve0 + v_ev[k][2 * i + 1];
@@ -797,10 +798,8 @@ fn prove_perm_zerocheck<H: HashSpec>(
     let v_even_evals: [Poly128; 4] = core::array::from_fn(|k| v_ev[k][0]);
     let v_odd_evals: [Poly128; 4] = core::array::from_fn(|k| v_od[k][0]);
     let eq_rzc = eq_table_p128(&r_zc);
-    let v_lo_evals: [Poly128; 4] =
-        core::array::from_fn(|k| dot_par(&v_trees[k][..half], &eq_rzc));
-    let v_hi_evals: [Poly128; 4] =
-        core::array::from_fn(|k| dot_par(&v_trees[k][half..], &eq_rzc));
+    let v_lo_evals: [Poly128; 4] = core::array::from_fn(|k| dot_par(&v_trees[k][..half], &eq_rzc));
+    let v_hi_evals: [Poly128; 4] = core::array::from_fn(|k| dot_par(&v_trees[k][half..], &eq_rzc));
     let mut raw_even_evals = [Poly128::ZERO; 6];
     let mut raw_odd_evals = [Poly128::ZERO; 6];
     for idx in 0..6 {
@@ -1191,10 +1190,8 @@ fn basefold_prove<H: HashSpec>(
     batch_sc_msgs.push(QuadMsg { g0: g0_0, g2: g2_0 });
     r_sc.push(r0);
 
-    let mut polys_cur: Vec<Vec<Poly128>> = all_polys
-        .iter()
-        .map(|p| fold_half_p128(p, r0))
-        .collect();
+    let mut polys_cur: Vec<Vec<Poly128>> =
+        all_polys.iter().map(|p| fold_half_p128(p, r0)).collect();
     for w in &mut weights {
         *w = fold_half_p128(w, r0);
     }
@@ -2177,11 +2174,8 @@ impl BlazePcs {
         debug_assert_eq!(p2_a, p2_b, "pi2 permutation product mismatch");
         let grand_products = [p1_a, p2_a];
 
-        let perm_oracle = BaseFoldOracle::<H>::commit(
-            &[&v0, &v1, &v2, &v3],
-            &self.inner_ntt,
-            self.perm_domain,
-        );
+        let perm_oracle =
+            BaseFoldOracle::<H>::commit(&[&v0, &v1, &v2, &v3], &self.inner_ntt, self.perm_domain);
         let perm_root = perm_oracle.root();
 
         let (perm, r_zc) = prove_perm_zerocheck(
@@ -2204,23 +2198,8 @@ impl BlazePcs {
 
         // 5. Sound 2-step batched binary BaseFold opening of ALL inner claims across 11 polynomials.
         let claims = build_blaze_basefold_claims(
-            log_4k,
-            r_col,
-            y_fold,
-            &r_rep,
-            s0,
-            s1,
-            u1_rep_val,
-            r2,
-            u2_at_r2,
-            z3,
-            u3_at_z3,
-            r4,
-            u4_at_r4,
-            r5,
-            u5_at_r5,
-            &r_zc,
-            &perm,
+            log_4k, r_col, y_fold, &r_rep, s0, s1, u1_rep_val, r2, u2_at_r2, z3, u3_at_z3, r4,
+            u4_at_r4, r5, u5_at_r5, &r_zc, &perm,
         );
         let basefold = basefold_prove(
             [
@@ -2793,23 +2772,8 @@ mod tests {
         tr.absorb_fields(b"blaze-rep-val", &[u1_rep_val]);
 
         let claims = build_blaze_basefold_claims(
-            log_4k,
-            r_col,
-            y_fold,
-            &r_rep,
-            s0,
-            s1,
-            u1_rep_val,
-            r2,
-            u2_at_r2,
-            z3,
-            u3_at_z3,
-            r4,
-            u4_at_r4,
-            r5,
-            u5_at_r5,
-            &r_zc,
-            &perm,
+            log_4k, r_col, y_fold, &r_rep, s0, s1, u1_rep_val, r2, u2_at_r2, z3, u3_at_z3, r4,
+            u4_at_r4, r5, u5_at_r5, &r_zc, &perm,
         );
         let all_polys: [&[Poly128]; NUM_BF_POLYS] = [
             &z,
@@ -2981,9 +2945,10 @@ mod tests {
             let perm_open = perm_oracle
                 .tree
                 .open(&perm_oracle.codeword, 4 * coset0, &q0, 0);
-            let offline_open = offline_oracle
-                .tree
-                .open(&offline_oracle.codeword, 2 * coset0, &q0, 0);
+            let offline_open =
+                offline_oracle
+                    .tree
+                    .open(&offline_oracle.codeword, 2 * coset0, &q0, 0);
             let mut fri_layer_opens = Vec::with_capacity(fri_trees.len());
             let mut cur_q = q0;
             for (stage_idx, (layer_cw, tree, leaf_w)) in fri_trees.iter().enumerate() {

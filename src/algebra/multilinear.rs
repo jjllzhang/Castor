@@ -19,9 +19,7 @@ pub(crate) fn eq_table(point: &[F]) -> Vec<F> {
         let (low_u, high_u) = weights_u[..2 * width].split_at_mut(width);
         // SAFETY: `low_u[..width]` was fully initialized in previous iterations (`axis = 0` wrote
         // index 0, and each iteration writes `high_u[..width]`).
-        let low = unsafe {
-            core::slice::from_raw_parts_mut(low_u.as_mut_ptr().cast::<F>(), width)
-        };
+        let low = unsafe { core::slice::from_raw_parts_mut(low_u.as_mut_ptr().cast::<F>(), width) };
         if width >= 16384 {
             low.par_chunks_mut(4096)
                 .zip(high_u.par_chunks_mut(4096))
@@ -37,7 +35,11 @@ pub(crate) fn eq_table(point: &[F]) -> Vec<F> {
 #[inline]
 fn eq_expand_slice(low: &mut [F], high: &mut [F], coord: F) {
     // SAFETY: `eq_expand_slice_uninit` writes every element of `high` with an initialized `F`.
-    eq_expand_slice_uninit(low, unsafe { crate::buffer::slice_as_uninit_mut(high) }, coord);
+    eq_expand_slice_uninit(
+        low,
+        unsafe { crate::buffer::slice_as_uninit_mut(high) },
+        coord,
+    );
 }
 
 #[inline]

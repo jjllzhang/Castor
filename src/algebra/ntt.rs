@@ -591,13 +591,7 @@ fn ntt_fused4_block(block: &mut [F], seg_elems: usize, tw: &[F; 15], split_inner
 }
 
 #[inline]
-unsafe fn ntt_fused4_range(
-    base: *mut F,
-    seg_elems: usize,
-    off: usize,
-    len: usize,
-    tw: &[F; 15],
-) {
+unsafe fn ntt_fused4_range(base: *mut F, seg_elems: usize, off: usize, len: usize, tw: &[F; 15]) {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",

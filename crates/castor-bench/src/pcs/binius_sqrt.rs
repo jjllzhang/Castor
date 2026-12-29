@@ -804,10 +804,14 @@ fn encode_interleaved_rate_half_wide(
                     core::ptr::copy_nonoverlapping(m1.as_ptr(), u1.as_mut_ptr().cast(), len);
                     core::ptr::copy_nonoverlapping(m2.as_ptr(), u2.as_mut_ptr().cast(), len);
                     core::ptr::copy_nonoverlapping(m3.as_ptr(), u3.as_mut_ptr().cast(), len);
-                    let r0 = core::slice::from_raw_parts_mut(u0.as_mut_ptr().cast::<Poly128>(), len);
-                    let r1 = core::slice::from_raw_parts_mut(u1.as_mut_ptr().cast::<Poly128>(), len);
-                    let r2 = core::slice::from_raw_parts_mut(u2.as_mut_ptr().cast::<Poly128>(), len);
-                    let r3 = core::slice::from_raw_parts_mut(u3.as_mut_ptr().cast::<Poly128>(), len);
+                    let r0 =
+                        core::slice::from_raw_parts_mut(u0.as_mut_ptr().cast::<Poly128>(), len);
+                    let r1 =
+                        core::slice::from_raw_parts_mut(u1.as_mut_ptr().cast::<Poly128>(), len);
+                    let r2 =
+                        core::slice::from_raw_parts_mut(u2.as_mut_ptr().cast::<Poly128>(), len);
+                    let r3 =
+                        core::slice::from_raw_parts_mut(u3.as_mut_ptr().cast::<Poly128>(), len);
                     add_ntt_fused2_slices(r0, r1, r2, r3, t_out, t_lo, t_hi);
                 }
             });
@@ -816,7 +820,13 @@ fn encode_interleaved_rate_half_wide(
     // SAFETY: Every element of `dst_u` was initialized by the fused copy + layers `(1, 2)` pass.
     let mut dst = {
         let mut raw = core::mem::ManuallyDrop::new(dst_u);
-        unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<Poly128>(), raw.len(), raw.capacity()) }
+        unsafe {
+            Vec::from_raw_parts(
+                raw.as_mut_ptr().cast::<Poly128>(),
+                raw.len(),
+                raw.capacity(),
+            )
+        }
     };
 
     // Remaining top layers `3..n_top` (fused 2 layers per sweep; parallel across blocks whenever
