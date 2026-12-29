@@ -49,15 +49,21 @@ fn choose_qa_tiling(cols: usize, rows: usize, elem_bytes: usize) -> Option<(usiz
 /// Process a single mirror stripe `(s, sp)` in Stage 2: forward upper QA layers, top `mul_omega`,
 /// pointwise spectral multiply, inverse top `mul_omega`, inverse upper QA layers, and scatter.
 ///
+/// When `r_strip < rows`, processes disjoint row strips `r0..r0+r_strip` inside an L2-resident
+/// scratch buffer `sub_stripe` (and `sub_out` when `c > 2`), eliminating L3 cache thrashing on
+/// large codewords (`N >= 2^28`) across high core counts.
+///
 /// Scales the final parity block (the only block when `c = 2`) in place to avoid an extra copy.
 #[allow(clippy::too_many_arguments)]
 unsafe fn process_stage2_mirror_stripe(
     stripe: &mut [Poly128],
+    sub_stripe: &mut [Poly128],
     out_stripe: &mut [Poly128],
     par_base: *mut Poly128,
     spectra: &[Poly128],
     cols: usize,
     rows: usize,
+    r_strip: usize,
     parity_blocks: usize,
     tile_cols: usize,
     half_t: usize,
@@ -70,91 +76,121 @@ unsafe fn process_stage2_mirror_stripe(
     let half_n = cols >> 1;
     let block_elems = cols * rows;
     let stripe_cols = 4 * num_tiles;
-    let col_bytes = rows * Poly128::NUM_BYTES;
+    let strip_col_bytes = r_strip * Poly128::NUM_BYTES;
 
-    qa_fwd_inner_bytes(
-        Poly128::as_bytes_mut(stripe),
-        stripe_cols,
-        col_bytes,
-        3,
-        2 + b,
-    );
-    qa_fwd_top(stripe, rows);
-
-    for blk in 0..parity_blocks {
-        let spec_blk = &spectra[blk * cols..(blk + 1) * cols];
-        let target: &mut [Poly128] = if blk + 1 < parity_blocks {
-            for t in 0..num_tiles {
-                let base_freq = t * half_t;
-                let o0 = (2 * t) * rows;
-                let o1 = (2 * t + 1) * rows;
-                let o2 = (2 * num_tiles + 2 * t) * rows;
-                let o3 = (2 * num_tiles + 2 * t + 1) * rows;
-                Poly128::scale_slice(
-                    &stripe[o0..o0 + rows],
-                    &mut out_stripe[o0..o0 + rows],
-                    spec_blk[base_freq + s],
-                );
-                Poly128::scale_slice(
-                    &stripe[o1..o1 + rows],
-                    &mut out_stripe[o1..o1 + rows],
-                    spec_blk[base_freq + sp],
-                );
-                Poly128::scale_slice(
-                    &stripe[o2..o2 + rows],
-                    &mut out_stripe[o2..o2 + rows],
-                    spec_blk[half_n + base_freq + s],
-                );
-                Poly128::scale_slice(
-                    &stripe[o3..o3 + rows],
-                    &mut out_stripe[o3..o3 + rows],
-                    spec_blk[half_n + base_freq + sp],
-                );
-            }
-            out_stripe
-        } else {
-            for t in 0..num_tiles {
-                let base_freq = t * half_t;
-                let o0 = (2 * t) * rows;
-                let o1 = (2 * t + 1) * rows;
-                let o2 = (2 * num_tiles + 2 * t) * rows;
-                let o3 = (2 * num_tiles + 2 * t + 1) * rows;
-                Poly128::scale_slice_inplace(&mut stripe[o0..o0 + rows], spec_blk[base_freq + s]);
-                Poly128::scale_slice_inplace(&mut stripe[o1..o1 + rows], spec_blk[base_freq + sp]);
-                Poly128::scale_slice_inplace(
-                    &mut stripe[o2..o2 + rows],
-                    spec_blk[half_n + base_freq + s],
-                );
-                Poly128::scale_slice_inplace(
-                    &mut stripe[o3..o3 + rows],
-                    spec_blk[half_n + base_freq + sp],
-                );
-            }
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let work_buf: &mut [Poly128] = if r_strip == rows {
             stripe
+        } else {
+            // Gather `r_strip` rows per column into contiguous L2-resident `sub_stripe`.
+            let src_base = stripe.as_ptr();
+            let dst_base = sub_stripe.as_mut_ptr();
+            for c in 0..stripe_cols {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_base.add(c * rows + r0),
+                        dst_base.add(c * r_strip),
+                        r_strip,
+                    );
+                }
+            }
+            sub_stripe
         };
 
-        qa_inv_top(target, rows);
-        qa_inv_inner_bytes(
-            Poly128::as_bytes_mut(target),
+        qa_fwd_inner_bytes(
+            Poly128::as_bytes_mut(work_buf),
             stripe_cols,
-            col_bytes,
-            2 + b,
+            strip_col_bytes,
             3,
+            2 + b,
         );
-        let dst_block = unsafe { par_base.add(blk * block_elems) };
-        unsafe {
-            scatter_mirror_stripe_to_natural(
-                target,
-                dst_block,
-                rows,
-                tile_cols,
-                half_t,
-                num_tiles,
-                s,
-                sp,
-                use_nt_parity,
+        qa_fwd_top(work_buf, r_strip);
+
+        for blk in 0..parity_blocks {
+            let spec_blk = &spectra[blk * cols..(blk + 1) * cols];
+            let target: &mut [Poly128] = if blk + 1 < parity_blocks {
+                for t in 0..num_tiles {
+                    let base_freq = t * half_t;
+                    let o0 = (2 * t) * r_strip;
+                    let o1 = (2 * t + 1) * r_strip;
+                    let o2 = (2 * num_tiles + 2 * t) * r_strip;
+                    let o3 = (2 * num_tiles + 2 * t + 1) * r_strip;
+                    Poly128::scale_slice(
+                        &work_buf[o0..o0 + r_strip],
+                        &mut out_stripe[o0..o0 + r_strip],
+                        spec_blk[base_freq + s],
+                    );
+                    Poly128::scale_slice(
+                        &work_buf[o1..o1 + r_strip],
+                        &mut out_stripe[o1..o1 + r_strip],
+                        spec_blk[base_freq + sp],
+                    );
+                    Poly128::scale_slice(
+                        &work_buf[o2..o2 + r_strip],
+                        &mut out_stripe[o2..o2 + r_strip],
+                        spec_blk[half_n + base_freq + s],
+                    );
+                    Poly128::scale_slice(
+                        &work_buf[o3..o3 + r_strip],
+                        &mut out_stripe[o3..o3 + r_strip],
+                        spec_blk[half_n + base_freq + sp],
+                    );
+                }
+                out_stripe
+            } else {
+                for t in 0..num_tiles {
+                    let base_freq = t * half_t;
+                    let o0 = (2 * t) * r_strip;
+                    let o1 = (2 * t + 1) * r_strip;
+                    let o2 = (2 * num_tiles + 2 * t) * r_strip;
+                    let o3 = (2 * num_tiles + 2 * t + 1) * r_strip;
+                    Poly128::scale_slice_inplace(
+                        &mut work_buf[o0..o0 + r_strip],
+                        spec_blk[base_freq + s],
+                    );
+                    Poly128::scale_slice_inplace(
+                        &mut work_buf[o1..o1 + r_strip],
+                        spec_blk[base_freq + sp],
+                    );
+                    Poly128::scale_slice_inplace(
+                        &mut work_buf[o2..o2 + r_strip],
+                        spec_blk[half_n + base_freq + s],
+                    );
+                    Poly128::scale_slice_inplace(
+                        &mut work_buf[o3..o3 + r_strip],
+                        spec_blk[half_n + base_freq + sp],
+                    );
+                }
+                work_buf
+            };
+
+            qa_inv_top(target, r_strip);
+            qa_inv_inner_bytes(
+                Poly128::as_bytes_mut(target),
+                stripe_cols,
+                strip_col_bytes,
+                2 + b,
+                3,
             );
+            let dst_block = unsafe { par_base.add(blk * block_elems) };
+            unsafe {
+                scatter_mirror_stripe_to_natural(
+                    target,
+                    dst_block,
+                    rows,
+                    r0,
+                    r_strip,
+                    tile_cols,
+                    half_t,
+                    num_tiles,
+                    s,
+                    sp,
+                    use_nt_parity,
+                );
+            }
         }
+        r0 += r_strip;
     }
 }
 
@@ -269,12 +305,39 @@ impl QaEncoder {
         let spectra = &self.spectra;
         let stripe_chunk = (num_stripes / (rayon_threads().max(1) * 2)).max(1);
 
+        // Choose row-strip height so Stage 2's per-thread working set (`sub_stripe` plus optional
+        // `out_stripe` when `c > 2`) stays within each core's L2/L3 share, preventing cross-core
+        // L3 thrashing at high thread counts while keeping 64-byte (`4 Poly128`) alignment for
+        // AVX-512 non-temporal streaming scatter.
+        let threads = rayon_threads().max(1);
+        let per_thread_budget = (16 * 1024 * 1024 / threads).clamp(512 * 1024, 8 * 1024 * 1024);
+        let buf_count = if parity_blocks > 1 { 2 } else { 1 };
+        let max_buf_bytes = per_thread_budget / buf_count;
+        let stripe_bytes = stripe_elems * Poly128::NUM_BYTES;
+        let r_strip = if stripe_bytes > max_buf_bytes && rows >= 8 {
+            let target_rows = (max_buf_bytes / (stripe_cols * Poly128::NUM_BYTES)).max(4);
+            let pow2 = (1usize << target_rows.ilog2()).clamp(4, rows);
+            if rows.is_multiple_of(pow2) {
+                pow2
+            } else {
+                rows
+            }
+        } else {
+            rows
+        };
+        let strip_elems = stripe_cols * r_strip;
+
         work.par_chunks_mut(stripe_chunk * stripe_elems)
             .enumerate()
             .for_each(|(task, work_group)| {
                 let p_base_idx = task * stripe_chunk;
+                let mut sub_stripe = if r_strip < rows {
+                    AlignedBuf::<Poly128>::new_zeroed(strip_elems)
+                } else {
+                    AlignedBuf::<Poly128>::new_zeroed(0)
+                };
                 let mut out_stripe = if parity_blocks > 1 {
-                    AlignedBuf::<Poly128>::new_zeroed(stripe_elems)
+                    AlignedBuf::<Poly128>::new_zeroed(strip_elems)
                 } else {
                     AlignedBuf::<Poly128>::new_zeroed(0)
                 };
@@ -286,11 +349,13 @@ impl QaEncoder {
                     unsafe {
                         process_stage2_mirror_stripe(
                             stripe,
+                            &mut sub_stripe,
                             &mut out_stripe,
                             par_base,
                             spectra,
                             cols,
                             rows,
+                            r_strip,
                             parity_blocks,
                             tile_cols,
                             half_t,
@@ -657,13 +722,16 @@ unsafe fn scatter_tile_to_mirror_stripes(
     }
 }
 
-/// Scatter mirror stripe `(s, sp)` (`4 * num_tiles` columns) back into natural column order.
+/// Scatter mirror stripe `(s, sp)` (`4 * num_tiles` columns, `r_strip` rows starting at `r0`)
+/// back into natural column order.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn scatter_mirror_stripe_to_natural(
     stripe: &[Poly128],
     natural_block_base: *mut Poly128,
     rows: usize,
+    r0: usize,
+    r_strip: usize,
     tile_cols: usize,
     half_t: usize,
     num_tiles: usize,
@@ -671,20 +739,20 @@ unsafe fn scatter_mirror_stripe_to_natural(
     sp: usize,
     non_temporal: bool,
 ) {
-    let col_bytes = rows * Poly128::NUM_BYTES;
+    let strip_bytes = r_strip * Poly128::NUM_BYTES;
     let src = stripe.as_ptr();
     let dst_offsets = [s, sp, half_t + s, half_t + sp];
     for t in 0..num_tiles {
-        let tile_dst = unsafe { natural_block_base.add(t * tile_cols * rows) };
-        let tile_src = unsafe { src.add(4 * t * rows) };
+        let tile_dst = unsafe { natural_block_base.add(t * tile_cols * rows + r0) };
+        let tile_src = unsafe { src.add(4 * t * r_strip) };
         for (slot, &col_off) in dst_offsets.iter().enumerate() {
             unsafe {
-                let src_p = tile_src.add(slot * rows);
+                let src_p = tile_src.add(slot * r_strip);
                 let dst_p = tile_dst.add(col_off * rows);
                 if non_temporal {
-                    stream_copy_bytes(src_p.cast::<u8>(), dst_p.cast::<u8>(), col_bytes);
+                    stream_copy_bytes(src_p.cast::<u8>(), dst_p.cast::<u8>(), strip_bytes);
                 } else {
-                    core::ptr::copy_nonoverlapping(src_p, dst_p, rows);
+                    core::ptr::copy_nonoverlapping(src_p, dst_p, r_strip);
                 }
             }
         }

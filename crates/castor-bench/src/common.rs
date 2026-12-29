@@ -185,12 +185,19 @@ pub struct WorkerExecOutput {
 /// Spawn the current executable with `args` and wait via `wait4` to measure exact child peak RSS.
 pub fn spawn_self_worker(args: &[String], num_threads: usize) -> std::io::Result<WorkerExecOutput> {
     let exe = std::env::current_exe()?;
-    let mut child = Command::new(exe)
-        .args(args)
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
         .env("RAYON_NUM_THREADS", num_threads.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    // Disable glibc's dynamic `M_MMAP_THRESHOLD` auto-raising (up to 32 MiB) in child workers so
+    // freeing multi-GiB prover buffers does not push subsequent 256-512 KiB verifier tables onto
+    // fragmented `brk` heap offsets with severe L1/L2 cache-set aliasing.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+        cmd.env("MALLOC_MMAP_THRESHOLD_", "131072");
+    }
+    let mut child = cmd.spawn()?;
 
     let mut stdout_pipe = child.stdout.take().expect("piped stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -243,12 +250,68 @@ pub fn spawn_self_worker(args: &[String], num_threads: usize) -> std::io::Result
     })
 }
 
-/// Configure global rayon thread pool (best-effort if not yet initialized).
+/// Restrict this worker process to the first `threads` CPUs within its inherited CPU affinity set.
+///
+/// Prevents a 1T–16T worker launched under a wide NUMA mask (e.g. `taskset -c 0-31`) from
+/// migrating onto idle low-frequency cores parked by `schedutil` or borrowing extra L3 slices from
+/// unrelated CCXs.
+#[cfg(target_os = "linux")]
+fn restrict_affinity_to_threads(threads: usize) {
+    let target = threads.max(1);
+    unsafe {
+        let mut current: libc::cpu_set_t = core::mem::zeroed();
+        if libc::sched_getaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &mut current) != 0 {
+            return;
+        }
+        let max_cpus = libc::CPU_SETSIZE as usize;
+        let mut restricted: libc::cpu_set_t = core::mem::zeroed();
+        libc::CPU_ZERO(&mut restricted);
+        let mut kept = 0usize;
+        for cpu in 0..max_cpus {
+            if libc::CPU_ISSET(cpu, &current) {
+                libc::CPU_SET(cpu, &mut restricted);
+                kept += 1;
+                if kept >= target {
+                    break;
+                }
+            }
+        }
+        if kept > 0 {
+            let _ =
+                libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &restricted);
+        }
+    }
+}
+
+/// Configure global rayon thread pool (best-effort if not yet initialized) and match process CPU
+/// affinity to the worker thread count on Linux.
 pub fn init_rayon_threads(threads: usize) {
+    #[cfg(target_os = "linux")]
+    restrict_affinity_to_threads(threads);
+
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
         .stack_size(16 << 20)
         .build_global();
+}
+
+/// Run a short register-only ALU spin on the current thread so dynamic frequency governors
+/// (such as `acpi-cpufreq` + `schedutil`) ramp an idle/woken core to its active boost P-state
+/// before a short timed call, without touching or pre-warming benchmark data caches.
+pub fn stabilize_current_cpu_clock(duration_ms: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+    let mut acc: u64 = 0x9E37_79B9_7F4A_7C15;
+    while std::time::Instant::now() < deadline {
+        for _ in 0..4096 {
+            acc = acc.wrapping_mul(0xBF58_476D_1CE4_E5B9).wrapping_add(1);
+        }
+        std::hint::black_box(acc);
+    }
+}
+
+/// Stabilize active CPU clocks across all threads in the global Rayon pool before timed runs.
+pub fn stabilize_rayon_pool_clocks(duration_ms: u64) {
+    rayon::broadcast(|_| stabilize_current_cpu_clock(duration_ms));
 }
 
 /// Return `(lo_idx, hi_idx)` of the middle sample(s) when sorting `values` ascending.

@@ -10,7 +10,7 @@ use castor_bench::{
     common::{
         HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices,
         parse_usize_list, random_point, random_poly128_vec, self_peak_rss_mib, sibling_csv_path,
-        spawn_self_worker,
+        spawn_self_worker, stabilize_current_cpu_clock, stabilize_rayon_pool_clocks,
     },
     pcs::{CastorInternalBreakdown, PcsBackendConfig, PcsScheme, build_pcs},
 };
@@ -158,21 +158,43 @@ fn run_worker(args: &Args) {
     let prep = pcs.prepare_witness(&evals);
     let point = random_point(log_n, args.seed ^ 0x9999 ^ (log_n as u64));
 
-    let verify_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .stack_size(16 << 20)
-        .build()
-        .expect("1T verify pool");
+    // Only construct an isolated 1-thread verify pool when the prover pool uses multiple threads;
+    // when `threads == 1`, verifying directly on the active main thread avoids waking an idle
+    // thread onto a cold low-frequency core under dynamic frequency scaling (`schedutil`).
+    let verify_pool = if threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .stack_size(16 << 20)
+                .build()
+                .expect("1T verify pool"),
+        )
+    } else {
+        None
+    };
+
+    let run_verify = |cm: &_, pt: &[castor::algebra::fields::Poly128], val, proof: &_| -> f64 {
+        if let Some(pool) = &verify_pool {
+            pool.install(|| {
+                stabilize_current_cpu_clock(35);
+                pcs.verify(cm, pt, val, proof, &[]).expect("verify")
+            })
+        } else {
+            stabilize_current_cpu_clock(15);
+            pcs.verify(cm, pt, val, proof, &[]).expect("verify")
+        }
+    };
 
     // Warmup
+    if args.warmup > 0 {
+        stabilize_rayon_pool_clocks(35);
+    }
     for _ in 0..args.warmup {
         let (cm, _, _) = pcs.commit(&evals, &prep).expect("warmup commit");
         let (val, proof, _, _) = pcs
             .eval(&cm, &evals, &prep, &point, &[])
             .expect("warmup eval");
-        verify_pool
-            .install(|| pcs.verify(&cm, &point, val, &proof, &[]))
-            .expect("warmup verify");
+        let _ = run_verify(&cm, &point, val, &proof);
     }
 
     let mut cm_bytes = 0usize;
@@ -185,9 +207,7 @@ fn run_worker(args: &Args) {
         );
         let (cm, c_ms, c_split) = pcs.commit(&evals, &prep).expect("commit");
         let (val, proof, e_ms, mut bd) = pcs.eval(&cm, &evals, &prep, &pt, &[]).expect("eval");
-        let v_ms = verify_pool
-            .install(|| pcs.verify(&cm, &pt, val, &proof, &[]))
-            .expect("verify");
+        let v_ms = run_verify(&cm, &pt, val, &proof);
 
         if let (Some(b), Some((enc_mk, tags))) = (bd.as_mut(), c_split) {
             b.commit_encode_merkle_ms = enc_mk;

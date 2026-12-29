@@ -11,6 +11,7 @@ use castor_bench::{
     common::{
         HashChoice, ScheduleArg, init_rayon_threads, median_f64, median_pair_indices,
         parse_usize_list, self_peak_rss_mib, sibling_csv_path, spawn_self_worker,
+        stabilize_current_cpu_clock, stabilize_rayon_pool_clocks,
     },
     flock_snark::{
         FlockHashCircuit, HashBatchInputs, HashWorkload, measure_native_1t_samples,
@@ -263,20 +264,42 @@ fn run_snark_worker(args: &Args) {
 
     let circuit = FlockHashCircuit::setup(workload, kappa);
     let inputs = HashBatchInputs::generate(workload, kappa, args.seed);
-    let verify_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .stack_size(16 << 20)
-        .build()
-        .expect("1T verify pool");
+    // Avoid creating a separate sleeping 1-thread verify pool when the worker itself runs with 1T;
+    // waking an idle pool thread under `schedutil` can land on a low-frequency core and cause 2x
+    // verify jitter.
+    let verify_pool = if args.worker_verify && threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .stack_size(16 << 20)
+                .build()
+                .expect("1T verify pool"),
+        )
+    } else {
+        None
+    };
+
+    let run_verify = |proof: &_| {
+        if let Some(pool) = &verify_pool {
+            pool.install(|| {
+                stabilize_current_cpu_clock(35);
+                verify_flock_snark(&circuit, pcs.as_ref(), proof, args.hash).expect("verify")
+            })
+        } else {
+            stabilize_current_cpu_clock(15);
+            verify_flock_snark(&circuit, pcs.as_ref(), proof, args.hash).expect("verify")
+        }
+    };
 
     // Warmup
+    if args.warmup > 0 {
+        stabilize_rayon_pool_clocks(35);
+    }
     for _ in 0..args.warmup {
         let (proof, _) =
             prove_flock_snark(&circuit, &inputs, pcs.as_ref(), args.hash).expect("warmup prove");
         if args.worker_verify {
-            verify_pool
-                .install(|| verify_flock_snark(&circuit, pcs.as_ref(), &proof, args.hash))
-                .expect("warmup verify");
+            let _ = run_verify(&proof);
         }
     }
 
@@ -294,9 +317,7 @@ fn run_snark_worker(args: &Args) {
         ring_switch_bytes = proof.ring_switch_bytes();
 
         let (vzc, vlc, vrs, vpcs, vtot) = if args.worker_verify {
-            verify_pool
-                .install(|| verify_flock_snark(&circuit, pcs.as_ref(), &proof, args.hash))
-                .expect("verify")
+            run_verify(&proof)
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0)
         };

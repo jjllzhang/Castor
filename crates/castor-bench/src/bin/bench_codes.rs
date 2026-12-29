@@ -10,7 +10,7 @@ use castor_bench::{
     codes::{CodeScheme, build_encoder},
     common::{
         init_rayon_threads, median_f64, parse_usize_list, random_poly128_vec, self_peak_rss_mib,
-        sibling_csv_path, spawn_self_worker,
+        sibling_csv_path, spawn_self_worker, stabilize_rayon_pool_clocks,
     },
 };
 use clap::Parser;
@@ -120,6 +120,9 @@ fn run_worker(args: &Args) {
     let encoder = build_encoder(scheme, rows, cols, args.seed);
     let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
 
+    if args.warmup > 0 {
+        stabilize_rayon_pool_clocks(35);
+    }
     for _ in 0..args.warmup {
         let out = encoder.encode(&msg);
         black_box(out);

@@ -206,7 +206,9 @@ impl<T: Copy> AlignedBuf<MaybeUninit<T>> {
 
         let rem = end_addr - aligned_start;
         let num_hp = rem.div_ceil(HUGE_PAGE);
-        let num_threads = p3_maybe_rayon::prelude::current_num_threads().max(1);
+        // Cap concurrent page-faulting workers to 8 so high core counts do not contend on
+        // Linux's per-node page-allocator / THP zero-page locks.
+        let num_threads = p3_maybe_rayon::prelude::current_num_threads().clamp(1, 8);
         let hp_per_chunk = num_hp.div_ceil(num_threads).max(1);
         let chunk_bytes = hp_per_chunk * HUGE_PAGE;
         let num_chunks = rem.div_ceil(chunk_bytes);
