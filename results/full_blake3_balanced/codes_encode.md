@@ -3,9 +3,9 @@
 
 | Scheme | Rate | N=2^20 (1T) | N=2^20 (32T) | N=2^24 (1T) | N=2^24 (32T) | N=2^28 (1T) | N=2^28 (32T) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Additive RS [LCH14, DP24] | 1/2 | 50.31 ms | 5.87 ms | 946.79 ms | 104.24 ms | 20088.83 ms | 1953.59 ms |
-| Ternary QA [LLXYY26b] | 1/2 | 48.80 ms | 13.23 ms | 648.63 ms | 145.04 ms | 21209.00 ms | 5990.45 ms |
-| Sketch+RS Bolt-max [GNR26] | 4/5 | 13.65 ms | 2.89 ms | 410.91 ms | 51.33 ms | 7542.02 ms | 826.14 ms |
-| Packed RAA Blaze [BCF+25] | 1/4 | 116.55 ms | 20.88 ms | 1649.22 ms | 358.55 ms | 26529.53 ms | 5506.84 ms |
-| Castor QA (rho=1/2) | 1/2 | 31.55 ms | 7.36 ms | 298.01 ms | 59.50 ms | 5908.80 ms | 1727.02 ms |
-| Castor QA (rho=1/4) | 1/4 | 42.56 ms | 9.99 ms | 556.69 ms | 116.93 ms | 11014.70 ms | 4164.47 ms |
+| Additive RS [LCH14, DP24] | 1/2 | 48.67 ms | 5.48 ms | 927.07 ms | 103.92 ms | 20159.52 ms | 1940.22 ms |
+| Ternary QA [LLXYY26b] | 1/2 | 47.48 ms | 12.27 ms | 644.99 ms | 144.46 ms | 20986.73 ms | 5958.65 ms |
+| Sketch+RS Bolt-max [GNR26] | 4/5 | 12.18 ms | 2.50 ms | 404.21 ms | 51.66 ms | 7424.51 ms | 821.16 ms |
+| Packed RAA Blaze [BCF+25] | 1/4 | 95.05 ms | 19.49 ms | 1605.90 ms | 358.87 ms | 26978.56 ms | 5484.94 ms |
+| Castor QA (rho=1/2) | 1/2 | 30.61 ms | 6.50 ms | 278.61 ms | 56.54 ms | 5869.73 ms | 1026.62 ms |
+| Castor QA (rho=1/4) | 1/4 | 29.99 ms | 7.92 ms | 551.11 ms | 103.65 ms | 10934.92 ms | 2038.64 ms |
