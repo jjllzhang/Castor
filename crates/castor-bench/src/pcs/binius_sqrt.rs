@@ -65,7 +65,7 @@ pub fn audit_binius_sqrt(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudi
             .to_string(),
         query_counts: vec![q],
         notes: format!(
-            "optimal rectangular aspect h=2^{log_h}, k=2^{log_k} (k/h = {}); q={q} queries ({achieved_q:.2}b)",
+            "Construction 3.7 (random-point); optimal rectangular aspect h=2^{log_h}, k=2^{log_k} (k/h = {}); q={q} queries ({achieved_q:.2}b)",
             k / h
         ),
     }

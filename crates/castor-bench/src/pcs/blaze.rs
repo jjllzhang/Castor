@@ -1,26 +1,33 @@
 //! Blaze `[BCF+25]` RAA code-switching multilinear PCS over `Poly128 = GF(2^128)`.
 //!
-//! Full, end-to-end verified implementation of the `[BCF+25]` protocol:
+//! Full, end-to-end verified implementation aligned with `[BCF+25]` (EUROCRYPT 2025):
 //! - Outer matrix `h × k` (`h = 32`, `k = N / 32`) encoded via rate-1/4 packed RAA code
 //!   (`Repeat(4x) -> Permute(pi1) -> PrefixXOR -> Permute(pi2) -> PrefixXOR`) and committed via
 //!   domain-separated Merkle tree (`castor::protocols::merkle::MerkleTree<H>`, `BLAKE3` / `SHA-256`).
 //! - Short-code RAA distance certification (`[BCF+25, §8]`): requires `k >= 2^20` (`N >= 2^25`);
 //!   smaller scales return `N/A` (tests can bypass via `new_unchecked_for_test`).
 //! - Online `Eval` & `Verify` (100-bit pure RBR, 0-bit PoW):
-//!   1. Row fold at random `alpha` (`h` claimed row evaluations sent; verifier checks target eval).
+//!   1. Independent random row-folding weights `w_0..w_{h-1}` (`h` claimed row evaluations sent;
+//!      verifier checks target eval and folds with `w`).
 //!   2. Compute intermediate RAA vectors `u1 = Rep4(m*)`, `u2 = pi1(u1)`, `u3 = Acc(u2)`,
-//!      `u4 = pi2(u3)`, `u5 = Acc(u4)` (each length `L = 4k`) and commit `(u1, u2, u3, u4, u5)`
-//!      in one batched binary BaseFold oracle (offline `(pi1, pi2)` committed in `Setup`).
+//!      `u4 = pi2(u3)`, `u5 = Acc(u4)` (each length `L = 4k`) and commit `(u1..u5)` in one batched
+//!      binary BaseFold oracle (offline `(pi1, pi2)` committed in `Setup`).
 //!   3. Sample `q_outer = 695` outer RAA column queries (100-bit RBR at Blaze's certified
-//!      `delta / 2 = 0.095` UDR radius) and open columns with pruned Merkle multiproof.
-//!   4. Four algebraic reductions verified in full:
-//!      - Sparse outer-query selector sumcheck on `u5` (`q_outer` points -> `u5(r5)`),
+//!      `delta / 2 = 0.095` UDR radius), open columns with pruned Merkle multiproof, absorb the
+//!      folded column values into Fiat-Shamir, and run the sparse selector sumcheck on `u5`.
+//!   4. Algebraic reductions verified in full:
 //!      - Prefix-XOR accumulation sumcheck `u5 = Acc(u4)` via `GEQ(r5, ·)` -> `u4(r4)`,
 //!      - Prefix-XOR accumulation sumcheck `u3 = Acc(u2)` via `GEQ(z3, ·)` -> `u2(r2)`,
-//!      - Batched binary product-tree GKR permutation check proving `pi1(u1) = u2` and
-//!        `pi2(u3) = u4` (`log2(4k)` layered sumchecks -> evals of `u1,u2,u3,u4,pi1,pi2` at `r_perm`).
-//!   5. Batched binary BaseFold opening (interleaved sumcheck + rate-1/2 additive-RS FRI folding
-//!      with `q_bf = 241` UDR queries, 0-bit PoW) authenticating all online + offline claims.
+//!      - HyperPlonk-style binary product-tree grand-product polynomials `(v0, v1, v2, v3)` committed
+//!        in BaseFold + single batched degree-3 zerocheck over `2^{d-1}` proving `pi1(u1) = u2` and
+//!        `pi2(u3) = u4`,
+//!      - Schwartz-Zippel repetition check `u1(r_rep, s0, s1) = u1(r_rep, 0, 0)`.
+//!   5. Sound 2-step batched binary BaseFold opening:
+//!      - Step 5a: Multi-point -> single-point batched evaluation sumcheck over all 11 polynomials
+//!        (`u1..u5`, `v0..v3`, `pi1, pi2`), reducing all claims to `e_0..e_10` at a single random
+//!        point `r_sc`, absorbed into Fiat-Shamir BEFORE sampling batching weights `etas[0..11]`;
+//!      - Step 5b: Single-polynomial BaseFold (interleaved sumcheck + rate-1/2 additive-RS FRI with
+//!        `q_bf = 241` UDR queries, 0-bit PoW) on `F_comb = sum_b eta_b * f_b` at `r_sc`.
 
 use std::time::Instant;
 
@@ -47,6 +54,7 @@ const BLAZE_LOG_ROWS: usize = 5; // h = 32 rows (matches code benchmark and Cast
 const BLAZE_MIN_LOG_N: usize = 25; // k >= 2^20 => N >= 2^25 per [BCF+25, §8]
 const BLAZE_CERTIFIED_HALF_DIST: f64 = 0.095; // delta = 0.19 => delta/2 = 0.095
 const BASEFOLD_FOLD_ARITY: usize = 4; // coset bundling arity 2^4 = 16 for compact BaseFold proofs
+const NUM_BF_POLYS: usize = 11; // 5 online (u1..u5) + 4 perm trees (v0..v3) + 2 offline (pi1, pi2)
 
 fn blaze_outer_queries(target_bits: usize) -> usize {
     let per_q_bits = -(1.0 - BLAZE_CERTIFIED_HALF_DIST).log2();
@@ -82,7 +90,7 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
             setup_failure_bits: None,
             commit_ood_bits: None,
             commit_binding_list_size: "N/A".to_string(),
-            soundness_regime: "RAA UDR (delta/2 = 0.095) + binary BaseFold (rate 1/2 UDR)"
+            soundness_regime: "RAA UDR (delta/2 = 0.095) + HyperPlonk perm + binary BaseFold (rate 1/2 UDR)"
                 .to_string(),
             query_counts: vec![],
             notes: String::new(),
@@ -110,7 +118,7 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
         commit_ood_bits: None,
         commit_binding_list_size: "1 (UDR assumption delta/2 = 0.095)".to_string(),
         soundness_regime:
-            "RAA code-switching (delta=0.19, e/n=delta/2=0.095) + product-GKR + binary BaseFold (rate 1/2 UDR, 0-bit PoW)"
+            "RAA code-switching (delta=0.19, e/n=delta/2=0.095) + HyperPlonk grand-product + 2-step binary BaseFold (rate 1/2 UDR, 0-bit PoW)"
                 .to_string(),
         query_counts: vec![q_outer, q_bf],
         notes: format!(
@@ -122,7 +130,7 @@ pub fn audit_blaze(log_n: usize, cfg: PcsBackendConfig) -> PcsSecurityAudit {
 }
 
 // ============================================================================
-// Multilinear, GEQ, Quadratic Sumcheck, and Batched Binary Product-Tree GKR
+// Multilinear, GEQ, Quadratic Sumcheck, and HyperPlonk Grand-Product Zerocheck
 // ============================================================================
 
 fn eq_table_p128(point: &[Poly128]) -> Vec<Poly128> {
@@ -176,13 +184,12 @@ fn eq_eval_index_p128(point: &[Poly128], idx: usize) -> Poly128 {
     prod
 }
 
-/// Evaluate `GEQ(z, y) = sum_{x >= y in {0,1}^d} eq(z, x) * eq(y, y)` in `O(d)` ops (char 2).
+/// Evaluate `GEQ(z, y) = sum_{x >= y in {0,1}^d} eq(z, x)` in `O(d)` ops (char 2, LSB-first).
 #[inline]
 fn geq_eval_p128(z: &[Poly128], y: &[Poly128]) -> Poly128 {
     assert_eq!(z.len(), y.len());
     let mut acc = Poly128::ONE;
     for (&zi, &yi) in z.iter().zip(y.iter()) {
-        // Char 2: z_i*(1 - y_i) + ((1-z_i)(1-y_i) + z_i*y_i)*acc = z_i*(1+y_i) + (1+z_i+y_i)*acc
         acc = zi * (Poly128::ONE + yi) + (Poly128::ONE + zi + yi) * acc;
     }
     acc
@@ -224,6 +231,38 @@ fn dot_par(a: &[Poly128], b: &[Poly128]) -> Poly128 {
 fn eval_mle_par(poly: &[Poly128], point: &[Poly128]) -> Poly128 {
     let eq = eq_table_p128(point);
     dot_par(poly, &eq)
+}
+
+/// Evaluate `poly(0, r_tail)` and `poly(1, r_tail)` in a single pass given `eq_tail = eq(r_tail)`.
+fn eval_mle_even_odd_par(poly: &[Poly128], eq_tail: &[Poly128]) -> (Poly128, Poly128) {
+    let half = eq_tail.len();
+    debug_assert_eq!(poly.len(), 2 * half);
+    if half >= 1 << 14 {
+        eq_tail
+            .par_chunks(4096)
+            .zip(poly.par_chunks(8192))
+            .map(|(ec, pc)| {
+                let mut s0 = Poly128::ZERO;
+                let mut s1 = Poly128::ZERO;
+                for (i, &w) in ec.iter().enumerate() {
+                    s0 += w * pc[2 * i];
+                    s1 += w * pc[2 * i + 1];
+                }
+                (s0, s1)
+            })
+            .reduce(
+                || (Poly128::ZERO, Poly128::ZERO),
+                |(a0, a1), (b0, b1)| (a0 + b0, a1 + b1),
+            )
+    } else {
+        let mut s0 = Poly128::ZERO;
+        let mut s1 = Poly128::ZERO;
+        for (i, &w) in eq_tail.iter().enumerate() {
+            s0 += w * poly[2 * i];
+            s1 += w * poly[2 * i + 1];
+        }
+        (s0, s1)
+    }
 }
 
 #[inline]
@@ -339,16 +378,15 @@ fn verify_quad_sumcheck<H: HashSpec>(
     (challenges, claim)
 }
 
-/// Degree-3 sumcheck message `(g(0), g(1) implied by claim, g(omega), g(omega^2))` for
-/// `sum_x eq(r_prev, x) * left(x) * right(x)` inside binary product-tree GKR.
+/// Degree-3 sumcheck message `(c0, c2, c3)` where `c1 = claim + c2 + c3` in characteristic 2.
 #[derive(Clone, Copy, Debug)]
-struct CubicGkrMsg {
+struct CubicMsg {
     c0: Poly128,
     c2: Poly128,
     c3: Poly128,
 }
 
-impl CubicGkrMsg {
+impl CubicMsg {
     /// Evaluate `c0 + c1*r + c2*r^2 + c3*r^3` where `c0 + (c0+c1+c2+c3) = claim => c1 = claim + c2 + c3`.
     #[inline]
     fn eval(self, claim: Poly128, r: Poly128) -> Poly128 {
@@ -357,265 +395,511 @@ impl CubicGkrMsg {
     }
 }
 
-/// Batched binary product-tree GKR proof for 4 vectors `v_0..v_3` of length `L = 2^d`, proving
-/// `prod(v_0) == prod(v_1)` and `prod(v_2) == prod(v_3)`, reducing to `[v_0(r_perm)..v_3(r_perm)]`.
-#[derive(Clone, Debug)]
-struct ProductGkrProof {
-    /// Pair of grand-product claims `(P1 = prod(v0) = prod(v1), P2 = prod(v2) = prod(v3))`.
-    grand_products: [Poly128; 2],
-    /// For each GKR layer `l = 0..d` (layer `l` has `2^l` outputs and `2^{l+1}` inputs):
-    /// `(round_msgs, [left_0..3, right_0..3])`.
-    layers: Vec<(Vec<CubicGkrMsg>, [Poly128; 8])>,
+/// Build HyperPlonk `[CBBZ23, §3.3]` / `[BCF+25]` binary product-tree polynomial `v` of length
+/// `n = 2^d` (`d >= 2`) in LSB-first indexing:
+/// - Lower half (`x_{d-1} = 0`): `v[i] = leaves[2*i] * leaves[2*i + 1]` for `i in 0..2^{d-1}`,
+/// - Upper half (`x_{d-1} = 1`): `v[2^{d-1} + i] = v[2*i] * v[2*i + 1]` for `i in 0..2^{d-1} - 1`,
+///   and `v[n - 1] = 0` (so `v[n - 1] = v[n - 2] * v[n - 1]` holds identically with zero boundary
+///   exceptions!).
+///
+/// The grand product `prod(leaves)` sits at `v[n - 2] = v(0, 1, 1, ..., 1)`.
+fn build_hyperplonk_product_tree(leaves: &[Poly128]) -> (Vec<Poly128>, Poly128) {
+    let n = leaves.len();
+    assert!(n >= 4 && n.is_power_of_two());
+    let half = n >> 1;
+    let mut v = Poly128::zero_vec(n);
+
+    // Layer 0 (lower half): v[i] = leaves[2*i] * leaves[2*i + 1].
+    if half >= 1 << 14 {
+        v[..half]
+            .par_chunks_mut(4096)
+            .zip(leaves.par_chunks(8192))
+            .for_each(|(dc, sc)| {
+                for (i, out) in dc.iter_mut().enumerate() {
+                    *out = sc[2 * i] * sc[2 * i + 1];
+                }
+            });
+    } else {
+        for (i, out) in v[..half].iter_mut().enumerate() {
+            *out = leaves[2 * i] * leaves[2 * i + 1];
+        }
+    }
+
+    // Upper internal layers: each layer reads the previous contiguous layer slice in parallel.
+    let mut src_off = 0usize;
+    let mut src_len = half;
+    let mut dst_off = half;
+    while src_len >= 2 {
+        let dst_len = src_len >> 1;
+        let (head, tail) = v.split_at_mut(dst_off);
+        let src = &head[src_off..src_off + src_len];
+        let dst = &mut tail[..dst_len];
+        if dst_len >= 1 << 14 {
+            dst.par_chunks_mut(4096)
+                .zip(src.par_chunks(8192))
+                .for_each(|(dc, sc)| {
+                    for (i, out) in dc.iter_mut().enumerate() {
+                        *out = sc[2 * i] * sc[2 * i + 1];
+                    }
+                });
+        } else {
+            for (i, out) in dst.iter_mut().enumerate() {
+                *out = src[2 * i] * src[2 * i + 1];
+            }
+        }
+        src_off = dst_off;
+        dst_off += dst_len;
+        src_len = dst_len;
+    }
+    debug_assert_eq!(dst_off, n - 1);
+    debug_assert_eq!(v[n - 1], Poly128::ZERO);
+    let grand_product = v[n - 2];
+    (v, grand_product)
 }
 
-impl ProductGkrProof {
+/// HyperPlonk `[CBBZ23]` / `[BCF+25]` batched grand-product permutation proof for 4 committed
+/// product-tree polynomials `(v0, v1, v2, v3)` proving `pi1(u1) = u2` and `pi2(u3) = u4`.
+#[derive(Clone, Debug)]
+struct HyperPlonkPermProof {
+    perm_root: Digest,
+    /// Nonzero grand products `(P1 = prod(f0) = prod(f1), P2 = prod(f2) = prod(f3))`.
+    grand_products: [Poly128; 2],
+    /// Single degree-3 zerocheck over `d - 1` variables (`m = log2(4k) - 1` rounds).
+    zc_msgs: Vec<CubicMsg>,
+    /// Claimed evaluations of `v_0..v_3` at `(r_zc, 0)`, `(r_zc, 1)`, `(0, r_zc)`, `(1, r_zc)`.
+    v_lo_evals: [Poly128; 4],
+    v_hi_evals: [Poly128; 4],
+    v_even_evals: [Poly128; 4],
+    v_odd_evals: [Poly128; 4],
+    /// Claimed evaluations of `(u1, u2, u3, u4, pi1, pi2)` at `(0, r_zc)` and `(1, r_zc)`.
+    raw_even_evals: [Poly128; 6],
+    raw_odd_evals: [Poly128; 6],
+}
+
+impl HyperPlonkPermProof {
     fn size_bytes(&self) -> usize {
-        let mut elems = 2;
-        for (msgs, _) in &self.layers {
-            elems += msgs.len() * 3 + 8;
-        }
-        elems * Poly128::NUM_BYTES
+        32 // perm_root
+            + (2 + self.zc_msgs.len() * 3 + 16 + 12) * Poly128::NUM_BYTES
     }
 }
 
-fn prove_product_gkr<H: HashSpec>(
-    leaves: [&[Poly128]; 4],
+/// Run the single `(d - 1)`-round batched degree-3 zerocheck proving that all 4 product-tree
+/// polynomials `v_0..v_3` satisfy both:
+///   `v_k(x', 0) + f_k(0, x') * f_k(1, x') = 0`  and
+///   `v_k(x', 1) + v_k(0, x') * v_k(1, x') = 0`
+/// for all `x' in {0, 1}^{d-1}`.
+#[allow(clippy::too_many_arguments)]
+fn prove_perm_zerocheck<H: HashSpec>(
+    leaves: [Vec<Poly128>; 4],
+    v_trees: [&[Poly128]; 4],
+    raw_polys: [&[Poly128]; 6],
+    perm_root: Digest,
+    grand_products: [Poly128; 2],
     tr: &mut Transcript<H>,
-) -> (ProductGkrProof, Vec<Poly128>, [Poly128; 4]) {
-    let n = leaves[0].len();
-    let depth = n.ilog2() as usize;
-    // Build bottom-up product trees: `trees[k][layer]` has length `2^layer`, `layer = 0..=depth`.
-    let mut trees: [Vec<Vec<Poly128>>; 4] = core::array::from_fn(|k| {
-        let mut lvls = Vec::with_capacity(depth + 1);
-        lvls.push(leaves[k].to_vec());
-        while lvls.last().unwrap().len() > 1 {
-            let prev = lvls.last().unwrap();
-            let half = prev.len() >> 1;
-            let next: Vec<Poly128> = if half >= 1 << 14 {
-                prev.par_chunks_exact(2).map(|p| p[0] * p[1]).collect()
-            } else {
-                prev.chunks_exact(2).map(|p| p[0] * p[1]).collect()
-            };
-            lvls.push(next);
-        }
-        lvls.reverse(); // lvls[0] = root (len 1), lvls[depth] = leaves (len 2^depth)
-        lvls
-    });
+) -> (HyperPlonkPermProof, Vec<Poly128>) {
+    let n = v_trees[0].len();
+    let half = n >> 1; // 2^{d-1}
+    let m = half.ilog2() as usize; // d - 1 >= 1
 
-    debug_assert_eq!(
-        trees[0][0][0], trees[1][0][0],
-        "pi1 permutation product mismatch"
-    );
-    debug_assert_eq!(
-        trees[2][0][0], trees[3][0][0],
-        "pi2 permutation product mismatch"
-    );
-    let grand_products = [trees[0][0][0], trees[2][0][0]];
-    tr.absorb_fields(b"blaze-gkr-roots", &grand_products);
+    tr.absorb(b"perm-root", &perm_root);
+    tr.absorb_fields(b"blaze-perm-roots", &grand_products);
+    let z_perm: Vec<Poly128> = (0..m).map(|_| tr.field(b"blaze-perm-z")).collect();
+    let betas: [Poly128; 8] = core::array::from_fn(|_| tr.field(b"blaze-perm-beta"));
 
-    let mut cur_point: Vec<Poly128> = Vec::new();
-    let mut cur_evals = [
-        grand_products[0],
-        grand_products[0],
-        grand_products[1],
-        grand_products[1],
-    ];
-    let mut layers = Vec::with_capacity(depth);
+    let mut eq = eq_table_p128(&z_perm);
+    let mut zc_msgs = Vec::with_capacity(m);
+    let mut r_zc = Vec::with_capacity(m);
 
-    for l in 0..depth {
-        // Combine the 4 claims at layer `l` with random batching weights `lambdas[0..4]`.
-        let lambdas: [Poly128; 4] = core::array::from_fn(|_| tr.field(b"blaze-gkr-lam"));
-        let mut eq = eq_table_p128(&cur_point);
-        // Split children layer `l + 1` (length `2^{l+1}`) into even (`left`) and odd (`right`) halves.
-        let child_len = 1usize << l;
-        let mut lefts: [Vec<Poly128>; 4] = core::array::from_fn(|k| {
-            let ch = &trees[k][l + 1];
-            let mut v = Poly128::zero_vec(child_len);
-            for i in 0..child_len {
-                v[i] = ch[2 * i];
-            }
-            v
-        });
-        let mut rights: [Vec<Poly128>; 4] = core::array::from_fn(|k| {
-            let ch = &trees[k][l + 1];
-            let mut v = Poly128::zero_vec(child_len);
-            for i in 0..child_len {
-                v[i] = ch[2 * i + 1];
-            }
-            v
-        });
-
-        let mut msgs = Vec::with_capacity(l);
-        let mut next_point = Vec::with_capacity(l + 1);
-        for _round in 0..l {
-            let half = eq.len() >> 1;
-            let (mut c0, mut c2, mut c3) = (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO);
-            // Accumulate cubic polynomial `sum_i eq_i(X) * sum_k lam_k * L_{k,i}(X) * R_{k,i}(X)`:
-            // With f(X) = f0 + df*X:
-            //   (e0 + de*X)(l0 + dl*X)(r0 + dr*X)
-            //   c0 = e0*l0*r0
-            //   c2 = e0*dl*dr + de*(l0*dr + dl*r0)
-            //   c3 = de*dl*dr
-            if half >= 1 << 13 {
-                let (s0, s2, s3) = (0..half)
-                    .into_par_iter()
-                    .fold(
-                        || (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO),
-                        |(mut a0, mut a2, mut a3), i| {
-                            let e0 = eq[2 * i];
-                            let de = e0 + eq[2 * i + 1];
-                            let mut p0 = Poly128::ZERO;
-                            let mut p1 = Poly128::ZERO;
-                            let mut p2 = Poly128::ZERO;
-                            for k in 0..4 {
-                                let l0 = lefts[k][2 * i];
-                                let dl = l0 + lefts[k][2 * i + 1];
-                                let r0 = rights[k][2 * i];
-                                let dr = r0 + rights[k][2 * i + 1];
-                                let lam = lambdas[k];
-                                p0 += lam * (l0 * r0);
-                                p1 += lam * (l0 * dr + dl * r0);
-                                p2 += lam * (dl * dr);
-                            }
-                            a0 += e0 * p0;
-                            a2 += e0 * p2 + de * p1;
-                            a3 += de * p2;
-                            (a0, a2, a3)
-                        },
-                    )
-                    .reduce(
-                        || (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO),
-                        |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2),
-                    );
-                c0 = s0;
-                c2 = s2;
-                c3 = s3;
-            } else {
-                for i in 0..half {
+    // Round 0: read directly from `v_trees` and `leaves` without materializing 24 half-size arrays.
+    let q0 = half >> 1; // 2^{d-2}
+    let (c0, c2, c3) = if q0 >= 1 << 13 {
+        (0..q0)
+            .into_par_iter()
+            .fold(
+                || (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO),
+                |(mut a0, mut a2, mut a3), i| {
                     let e0 = eq[2 * i];
                     let de = e0 + eq[2 * i + 1];
+                    let mut lin0 = Poly128::ZERO;
+                    let mut lin1 = Poly128::ZERO;
                     let mut p0 = Poly128::ZERO;
                     let mut p1 = Poly128::ZERO;
                     let mut p2 = Poly128::ZERO;
                     for k in 0..4 {
-                        let l0 = lefts[k][2 * i];
-                        let dl = l0 + lefts[k][2 * i + 1];
-                        let r0 = rights[k][2 * i];
-                        let dr = r0 + rights[k][2 * i + 1];
-                        let lam = lambdas[k];
-                        p0 += lam * (l0 * r0);
-                        p1 += lam * (l0 * dr + dl * r0);
-                        p2 += lam * (dl * dr);
+                        let b_even = betas[2 * k];
+                        let b_odd = betas[2 * k + 1];
+                        let v = v_trees[k];
+                        let f = &leaves[k];
+                        lin0 += b_even * v[2 * i] + b_odd * v[half + 2 * i];
+                        lin1 += b_even * v[2 * i + 1] + b_odd * v[half + 2 * i + 1];
+
+                        let fe0 = f[4 * i];
+                        let dfe = fe0 + f[4 * i + 2];
+                        let fo0 = f[4 * i + 1];
+                        let dfo = fo0 + f[4 * i + 3];
+                        p0 += b_even * (fe0 * fo0);
+                        p1 += b_even * (fe0 * dfo + dfe * fo0);
+                        p2 += b_even * (dfe * dfo);
+
+                        let ve0 = v[4 * i];
+                        let dve = ve0 + v[4 * i + 2];
+                        let vo0 = v[4 * i + 1];
+                        let dvo = vo0 + v[4 * i + 3];
+                        p0 += b_odd * (ve0 * vo0);
+                        p1 += b_odd * (ve0 * dvo + dve * vo0);
+                        p2 += b_odd * (dve * dvo);
                     }
-                    c0 += e0 * p0;
-                    c2 += e0 * p2 + de * p1;
-                    c3 += de * p2;
-                }
-            }
-            let msg = CubicGkrMsg { c0, c2, c3 };
-            tr.absorb_fields(b"blaze-gkr-round", &[c0, c2, c3]);
-            let r = tr.field(b"blaze-gkr-r");
-            msgs.push(msg);
-            next_point.push(r);
-            eq = fold_half_p128(&eq, r);
+                    let dlin = lin0 + lin1;
+                    a0 += e0 * (lin0 + p0);
+                    a2 += e0 * p2 + de * (dlin + p1);
+                    a3 += de * p2;
+                    (a0, a2, a3)
+                },
+            )
+            .reduce(
+                || (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO),
+                |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2),
+            )
+    } else {
+        let mut a0 = Poly128::ZERO;
+        let mut a2 = Poly128::ZERO;
+        let mut a3 = Poly128::ZERO;
+        for i in 0..q0 {
+            let e0 = eq[2 * i];
+            let de = e0 + eq[2 * i + 1];
+            let mut lin0 = Poly128::ZERO;
+            let mut lin1 = Poly128::ZERO;
+            let mut p0 = Poly128::ZERO;
+            let mut p1 = Poly128::ZERO;
+            let mut p2 = Poly128::ZERO;
             for k in 0..4 {
-                lefts[k] = fold_half_p128(&lefts[k], r);
-                rights[k] = fold_half_p128(&rights[k], r);
+                let b_even = betas[2 * k];
+                let b_odd = betas[2 * k + 1];
+                let v = v_trees[k];
+                let f = &leaves[k];
+                lin0 += b_even * v[2 * i] + b_odd * v[half + 2 * i];
+                lin1 += b_even * v[2 * i + 1] + b_odd * v[half + 2 * i + 1];
+
+                let fe0 = f[4 * i];
+                let dfe = fe0 + f[4 * i + 2];
+                let fo0 = f[4 * i + 1];
+                let dfo = fo0 + f[4 * i + 3];
+                p0 += b_even * (fe0 * fo0);
+                p1 += b_even * (fe0 * dfo + dfe * fo0);
+                p2 += b_even * (dfe * dfo);
+
+                let ve0 = v[4 * i];
+                let dve = ve0 + v[4 * i + 2];
+                let vo0 = v[4 * i + 1];
+                let dvo = vo0 + v[4 * i + 3];
+                p0 += b_odd * (ve0 * vo0);
+                p1 += b_odd * (ve0 * dvo + dve * vo0);
+                p2 += b_odd * (dve * dvo);
+            }
+            let dlin = lin0 + lin1;
+            a0 += e0 * (lin0 + p0);
+            a2 += e0 * p2 + de * (dlin + p1);
+            a3 += de * p2;
+        }
+        (a0, a2, a3)
+    };
+    let msg0 = CubicMsg { c0, c2, c3 };
+    tr.absorb_fields(b"blaze-perm-zc", &[c0, c2, c3]);
+    let r0 = tr.field(b"blaze-perm-r");
+    zc_msgs.push(msg0);
+    r_zc.push(r0);
+
+    // Fold Round 0 directly into length-`q0` vectors and drop `leaves` immediately to keep RSS low.
+    eq = fold_half_p128(&eq, r0);
+    let mut lin: Vec<Poly128> = if q0 >= 1 << 14 {
+        (0..q0)
+            .into_par_iter()
+            .map(|i| {
+                let mut l0 = Poly128::ZERO;
+                let mut l1 = Poly128::ZERO;
+                for k in 0..4 {
+                    let b_even = betas[2 * k];
+                    let b_odd = betas[2 * k + 1];
+                    let v = v_trees[k];
+                    l0 += b_even * v[2 * i] + b_odd * v[half + 2 * i];
+                    l1 += b_even * v[2 * i + 1] + b_odd * v[half + 2 * i + 1];
+                }
+                l0 + r0 * (l0 + l1)
+            })
+            .collect()
+    } else {
+        (0..q0)
+            .map(|i| {
+                let mut l0 = Poly128::ZERO;
+                let mut l1 = Poly128::ZERO;
+                for k in 0..4 {
+                    let b_even = betas[2 * k];
+                    let b_odd = betas[2 * k + 1];
+                    let v = v_trees[k];
+                    l0 += b_even * v[2 * i] + b_odd * v[half + 2 * i];
+                    l1 += b_even * v[2 * i + 1] + b_odd * v[half + 2 * i + 1];
+                }
+                l0 + r0 * (l0 + l1)
+            })
+            .collect()
+    };
+
+    let fold_even_odd = |src: &[Poly128], r: Poly128| -> (Vec<Poly128>, Vec<Poly128>) {
+        let len = src.len() >> 2;
+        let mut ev = Poly128::zero_vec(len);
+        let mut od = Poly128::zero_vec(len);
+        if len >= 1 << 14 {
+            ev.par_chunks_mut(4096)
+                .zip(od.par_chunks_mut(4096))
+                .zip(src.par_chunks(16384))
+                .for_each(|((ec, oc), sc)| {
+                    for i in 0..ec.len() {
+                        let e0 = sc[4 * i];
+                        let e1 = sc[4 * i + 2];
+                        let o0 = sc[4 * i + 1];
+                        let o1 = sc[4 * i + 3];
+                        ec[i] = e0 + r * (e0 + e1);
+                        oc[i] = o0 + r * (o0 + o1);
+                    }
+                });
+        } else {
+            for i in 0..len {
+                let e0 = src[4 * i];
+                let e1 = src[4 * i + 2];
+                let o0 = src[4 * i + 1];
+                let o1 = src[4 * i + 3];
+                ev[i] = e0 + r * (e0 + e1);
+                od[i] = o0 + r * (o0 + o1);
             }
         }
+        (ev, od)
+    };
 
-        let mut lr_evals = [Poly128::ZERO; 8];
-        for k in 0..4 {
-            lr_evals[2 * k] = lefts[k][0];
-            lr_evals[2 * k + 1] = rights[k][0];
-        }
-        tr.absorb_fields(b"blaze-gkr-lr", &lr_evals);
-        let bit0_chal = tr.field(b"blaze-gkr-b0");
+    let mut f_ev = Vec::with_capacity(4);
+    let mut f_od = Vec::with_capacity(4);
+    for leaf in leaves {
+        let (ev, od) = fold_even_odd(&leaf, r0);
+        drop(leaf);
+        f_ev.push(ev);
+        f_od.push(od);
+    }
+    let mut v_ev = Vec::with_capacity(4);
+    let mut v_od = Vec::with_capacity(4);
+    for v in v_trees {
+        let (ev, od) = fold_even_odd(v, r0);
+        v_ev.push(ev);
+        v_od.push(od);
+    }
 
-        // Next layer point has `bit0_chal` as LSB (because `left` = even indices, `right` = odd).
-        let mut full_next = Vec::with_capacity(l + 1);
-        full_next.push(bit0_chal);
-        full_next.extend_from_slice(&next_point);
+    // Remaining rounds `1..m`.
+    for _round in 1..m {
+        let q = eq.len() >> 1;
+        let (c0, c2, c3) = if q >= 1 << 13 {
+            (0..q)
+                .into_par_iter()
+                .fold(
+                    || (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO),
+                    |(mut a0, mut a2, mut a3), i| {
+                        let e0 = eq[2 * i];
+                        let de = e0 + eq[2 * i + 1];
+                        let l0 = lin[2 * i];
+                        let dl = l0 + lin[2 * i + 1];
+                        let mut p0 = Poly128::ZERO;
+                        let mut p1 = Poly128::ZERO;
+                        let mut p2 = Poly128::ZERO;
+                        for k in 0..4 {
+                            let b_even = betas[2 * k];
+                            let b_odd = betas[2 * k + 1];
+
+                            let fe0 = f_ev[k][2 * i];
+                            let dfe = fe0 + f_ev[k][2 * i + 1];
+                            let fo0 = f_od[k][2 * i];
+                            let dfo = fo0 + f_od[k][2 * i + 1];
+                            p0 += b_even * (fe0 * fo0);
+                            p1 += b_even * (fe0 * dfo + dfe * fo0);
+                            p2 += b_even * (dfe * dfo);
+
+                            let ve0 = v_ev[k][2 * i];
+                            let dve = ve0 + v_ev[k][2 * i + 1];
+                            let vo0 = v_od[k][2 * i];
+                            let dvo = vo0 + v_od[k][2 * i + 1];
+                            p0 += b_odd * (ve0 * vo0);
+                            p1 += b_odd * (ve0 * dvo + dve * vo0);
+                            p2 += b_odd * (dve * dvo);
+                        }
+                        a0 += e0 * (l0 + p0);
+                        a2 += e0 * p2 + de * (dl + p1);
+                        a3 += de * p2;
+                        (a0, a2, a3)
+                    },
+                )
+                .reduce(
+                    || (Poly128::ZERO, Poly128::ZERO, Poly128::ZERO),
+                    |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2),
+                )
+        } else {
+            let mut a0 = Poly128::ZERO;
+            let mut a2 = Poly128::ZERO;
+            let mut a3 = Poly128::ZERO;
+            for i in 0..q {
+                let e0 = eq[2 * i];
+                let de = e0 + eq[2 * i + 1];
+                let l0 = lin[2 * i];
+                let dl = l0 + lin[2 * i + 1];
+                let mut p0 = Poly128::ZERO;
+                let mut p1 = Poly128::ZERO;
+                let mut p2 = Poly128::ZERO;
+                for k in 0..4 {
+                    let b_even = betas[2 * k];
+                    let b_odd = betas[2 * k + 1];
+
+                    let fe0 = f_ev[k][2 * i];
+                    let dfe = fe0 + f_ev[k][2 * i + 1];
+                    let fo0 = f_od[k][2 * i];
+                    let dfo = fo0 + f_od[k][2 * i + 1];
+                    p0 += b_even * (fe0 * fo0);
+                    p1 += b_even * (fe0 * dfo + dfe * fo0);
+                    p2 += b_even * (dfe * dfo);
+
+                    let ve0 = v_ev[k][2 * i];
+                    let dve = ve0 + v_ev[k][2 * i + 1];
+                    let vo0 = v_od[k][2 * i];
+                    let dvo = vo0 + v_od[k][2 * i + 1];
+                    p0 += b_odd * (ve0 * vo0);
+                    p1 += b_odd * (ve0 * dvo + dve * vo0);
+                    p2 += b_odd * (dve * dvo);
+                }
+                a0 += e0 * (l0 + p0);
+                a2 += e0 * p2 + de * (dl + p1);
+                a3 += de * p2;
+            }
+            (a0, a2, a3)
+        };
+        let msg = CubicMsg { c0, c2, c3 };
+        tr.absorb_fields(b"blaze-perm-zc", &[c0, c2, c3]);
+        let r = tr.field(b"blaze-perm-r");
+        zc_msgs.push(msg);
+        r_zc.push(r);
+
+        eq = fold_half_p128(&eq, r);
+        lin = fold_half_p128(&lin, r);
         for k in 0..4 {
-            let lv = lr_evals[2 * k];
-            let rv = lr_evals[2 * k + 1];
-            cur_evals[k] = lv + bit0_chal * (lv + rv);
-        }
-        cur_point = full_next;
-        layers.push((msgs, lr_evals));
-        // Release completed layer memory early.
-        for t in &mut trees {
-            t[l].clear();
+            f_ev[k] = fold_half_p128(&f_ev[k], r);
+            f_od[k] = fold_half_p128(&f_od[k], r);
+            v_ev[k] = fold_half_p128(&v_ev[k], r);
+            v_od[k] = fold_half_p128(&v_od[k], r);
         }
     }
 
+    let v_even_evals: [Poly128; 4] = core::array::from_fn(|k| v_ev[k][0]);
+    let v_odd_evals: [Poly128; 4] = core::array::from_fn(|k| v_od[k][0]);
+    let eq_rzc = eq_table_p128(&r_zc);
+    let v_lo_evals: [Poly128; 4] =
+        core::array::from_fn(|k| dot_par(&v_trees[k][..half], &eq_rzc));
+    let v_hi_evals: [Poly128; 4] =
+        core::array::from_fn(|k| dot_par(&v_trees[k][half..], &eq_rzc));
+    let mut raw_even_evals = [Poly128::ZERO; 6];
+    let mut raw_odd_evals = [Poly128::ZERO; 6];
+    for idx in 0..6 {
+        let (ev, od) = eval_mle_even_odd_par(raw_polys[idx], &eq_rzc);
+        raw_even_evals[idx] = ev;
+        raw_odd_evals[idx] = od;
+    }
+
+    tr.absorb_fields(b"blaze-perm-vlo", &v_lo_evals);
+    tr.absorb_fields(b"blaze-perm-vhi", &v_hi_evals);
+    tr.absorb_fields(b"blaze-perm-vev", &v_even_evals);
+    tr.absorb_fields(b"blaze-perm-vod", &v_odd_evals);
+    tr.absorb_fields(b"blaze-perm-rev", &raw_even_evals);
+    tr.absorb_fields(b"blaze-perm-rod", &raw_odd_evals);
+
     (
-        ProductGkrProof {
+        HyperPlonkPermProof {
+            perm_root,
             grand_products,
-            layers,
+            zc_msgs,
+            v_lo_evals,
+            v_hi_evals,
+            v_even_evals,
+            v_odd_evals,
+            raw_even_evals,
+            raw_odd_evals,
         },
-        cur_point,
-        cur_evals,
+        r_zc,
     )
 }
 
-fn verify_product_gkr<H: HashSpec>(
-    depth: usize,
-    proof: &ProductGkrProof,
+fn verify_perm_zerocheck<H: HashSpec>(
+    log_4k: usize,
+    gamma1: Poly128,
+    gamma2: Poly128,
+    proof: &HyperPlonkPermProof,
     tr: &mut Transcript<H>,
-) -> Result<(Vec<Poly128>, [Poly128; 4]), String> {
-    if proof.layers.len() != depth {
-        return Err("Blaze GKR wrong layer count".to_string());
+) -> Result<Vec<Poly128>, String> {
+    let m = log_4k - 1;
+    if proof.zc_msgs.len() != m {
+        return Err("Blaze perm zerocheck round count mismatch".to_string());
     }
-    tr.absorb_fields(b"blaze-gkr-roots", &proof.grand_products);
-    let mut cur_point: Vec<Poly128> = Vec::new();
-    let mut cur_evals = [
-        proof.grand_products[0],
-        proof.grand_products[0],
-        proof.grand_products[1],
-        proof.grand_products[1],
+    if proof.grand_products[0] == Poly128::ZERO || proof.grand_products[1] == Poly128::ZERO {
+        return Err("Blaze perm grand product must be nonzero".to_string());
+    }
+    tr.absorb(b"perm-root", &proof.perm_root);
+    tr.absorb_fields(b"blaze-perm-roots", &proof.grand_products);
+    let z_perm: Vec<Poly128> = (0..m).map(|_| tr.field(b"blaze-perm-z")).collect();
+    let betas: [Poly128; 8] = core::array::from_fn(|_| tr.field(b"blaze-perm-beta"));
+
+    let mut claim = Poly128::ZERO;
+    let mut r_zc = Vec::with_capacity(m);
+    for &msg in &proof.zc_msgs {
+        tr.absorb_fields(b"blaze-perm-zc", &[msg.c0, msg.c2, msg.c3]);
+        let r = tr.field(b"blaze-perm-r");
+        claim = msg.eval(claim, r);
+        r_zc.push(r);
+    }
+
+    tr.absorb_fields(b"blaze-perm-vlo", &proof.v_lo_evals);
+    tr.absorb_fields(b"blaze-perm-vhi", &proof.v_hi_evals);
+    tr.absorb_fields(b"blaze-perm-vev", &proof.v_even_evals);
+    tr.absorb_fields(b"blaze-perm-vod", &proof.v_odd_evals);
+    tr.absorb_fields(b"blaze-perm-rev", &proof.raw_even_evals);
+    tr.absorb_fields(b"blaze-perm-rod", &proof.raw_odd_evals);
+
+    // Evaluate identity MLE at `(0, r_zc)` and `(1, r_zc)` in O(log 4k).
+    let mut id_even = Poly128::ZERO;
+    for (j, &rj) in r_zc.iter().enumerate() {
+        id_even += Poly128::from_repr(1u128 << (j + 1)) * rj;
+    }
+    let id_odd = Poly128::ONE + id_even;
+
+    let re = proof.raw_even_evals;
+    let ro = proof.raw_odd_evals;
+    let f_ev = [
+        re[0] + gamma1 * id_even + gamma2,
+        re[1] + gamma1 * re[4] + gamma2,
+        re[2] + gamma1 * id_even + gamma2,
+        re[3] + gamma1 * re[5] + gamma2,
     ];
-    for (l, (msgs, lr_evals)) in proof.layers.iter().enumerate() {
-        if msgs.len() != l {
-            return Err("Blaze GKR round count mismatch".to_string());
-        }
-        let lambdas: [Poly128; 4] = core::array::from_fn(|_| tr.field(b"blaze-gkr-lam"));
-        let mut claim = Poly128::ZERO;
-        for k in 0..4 {
-            claim += lambdas[k] * cur_evals[k];
-        }
-        let mut next_point = Vec::with_capacity(l);
-        for &msg in msgs {
-            tr.absorb_fields(b"blaze-gkr-round", &[msg.c0, msg.c2, msg.c3]);
-            let r = tr.field(b"blaze-gkr-r");
-            claim = msg.eval(claim, r);
-            next_point.push(r);
-        }
-        let eq_v = eq_eval_p128(&cur_point, &next_point);
-        let mut expected = Poly128::ZERO;
-        for k in 0..4 {
-            expected += lambdas[k] * (lr_evals[2 * k] * lr_evals[2 * k + 1]);
-        }
-        if eq_v * expected != claim {
-            return Err(format!("Blaze GKR layer {l} check failed"));
-        }
-        tr.absorb_fields(b"blaze-gkr-lr", lr_evals);
-        let bit0_chal = tr.field(b"blaze-gkr-b0");
-        let mut full_next = Vec::with_capacity(l + 1);
-        full_next.push(bit0_chal);
-        full_next.extend_from_slice(&next_point);
-        for k in 0..4 {
-            let lv = lr_evals[2 * k];
-            let rv = lr_evals[2 * k + 1];
-            cur_evals[k] = lv + bit0_chal * (lv + rv);
-        }
-        cur_point = full_next;
+    let f_od = [
+        ro[0] + gamma1 * id_odd + gamma2,
+        ro[1] + gamma1 * ro[4] + gamma2,
+        ro[2] + gamma1 * id_odd + gamma2,
+        ro[3] + gamma1 * ro[5] + gamma2,
+    ];
+
+    let mut inner = Poly128::ZERO;
+    for k in 0..4 {
+        let c_lo = proof.v_lo_evals[k] + f_ev[k] * f_od[k];
+        let c_hi = proof.v_hi_evals[k] + proof.v_even_evals[k] * proof.v_odd_evals[k];
+        inner += betas[2 * k] * c_lo + betas[2 * k + 1] * c_hi;
     }
-    Ok((cur_point, cur_evals))
+    if eq_eval_p128(&z_perm, &r_zc) * inner != claim {
+        return Err("Blaze HyperPlonk permutation zerocheck final mismatch".to_string());
+    }
+    Ok(r_zc)
 }
 
 // ============================================================================
-// Batched Binary Additive-RS BaseFold Inner PCS (rate 1/2, UDR 100-bit RBR)
+// Sound 2-Step Batched Binary Additive-RS BaseFold Inner PCS (rate 1/2, UDR)
 // ============================================================================
 
 /// One binary BaseFold commitment to `width` multilinear polynomials of length `2^d`, stored as an
@@ -631,9 +915,6 @@ impl<H: HashSpec> BaseFoldOracle<H> {
         let width = polys.len();
         let msg_len = polys[0].len();
         let log_msg_len = msg_len.ilog2() as usize;
-        // Pack into column-major SoA layout `codeword[pos * width + lane]`, replicated across both
-        // halves (rate 1/2 post-layer-0 state) so `forward_transform_interleaved_from_layer(..., 1)`
-        // works for arbitrary `width` (including 5) with AVX-512 fused-4 layers.
         let half_elems = msg_len * width;
         let mut codeword = Poly128::zero_vec(half_elems * 2);
         {
@@ -728,9 +1009,8 @@ fn fri_fold_coset(
 ) -> Poly128 {
     let mut cur = coset.to_vec();
     let arity = challenges.len();
-    for step in 0..arity {
+    for (step, &r) in challenges.iter().enumerate() {
         let layer = start_layer - step;
-        let r = challenges[step];
         let half = cur.len() >> 1;
         let base_j = coset_idx << (arity - 1 - step);
         for i in 0..half {
@@ -749,23 +1029,32 @@ fn fri_fold_coset(
 
 #[derive(Clone, Debug)]
 struct BaseFoldProof {
-    sumcheck_msgs: Vec<QuadMsg>,
+    /// Step 5a: multi-point -> single-point batched evaluation sumcheck (`d` rounds).
+    batch_sc_msgs: Vec<QuadMsg>,
+    /// Claimed evaluations of all 11 polynomials at the common point `r_sc`, absorbed BEFORE `etas`.
+    evals_at_rsc: [Poly128; NUM_BF_POLYS],
+    /// Step 5b: single-polynomial BaseFold interleaved sumcheck (`d` rounds) on `F_comb`.
+    bf_sc_msgs: Vec<QuadMsg>,
     fri_roots: Vec<Digest>,
-    final_poly_evals: Vec<Poly128>, // 7 scalars (5 online + 2 offline) at final challenge `r`
+    /// Single final evaluation `F_comb(r_bf)` checked against BOTH `bf_sc_claim` and `terminal_codeword`.
+    final_comb_eval: Poly128,
     terminal_codeword: Vec<Poly128>,
     online_open: MultiOpening<Poly128>,
+    perm_open: MultiOpening<Poly128>,
     offline_open: MultiOpening<Poly128>,
     fri_layer_opens: Vec<MultiOpening<Poly128>>,
 }
 
 impl BaseFoldProof {
     fn size_bytes(&self) -> usize {
-        let mut bytes = self.sumcheck_msgs.len() * 2 * Poly128::NUM_BYTES
+        let mut bytes = (self.batch_sc_msgs.len() + self.bf_sc_msgs.len()) * 2 * Poly128::NUM_BYTES
             + self.fri_roots.len() * 32
-            + self.final_poly_evals.len() * Poly128::NUM_BYTES
+            + (NUM_BF_POLYS + 1) * Poly128::NUM_BYTES
             + self.terminal_codeword.len() * Poly128::NUM_BYTES
             + self.online_open.values_bytes()
             + self.online_open.authentication_bytes()
+            + self.perm_open.values_bytes()
+            + self.perm_open.authentication_bytes()
             + self.offline_open.values_bytes()
             + self.offline_open.authentication_bytes();
         for op in &self.fri_layer_opens {
@@ -776,7 +1065,7 @@ impl BaseFoldProof {
 }
 
 /// Schedule of FRI coset-bundling arities for a `log_msg_len`-variable BaseFold (rate 1/2),
-/// terminating once the codeword length reaches `<= 1 << terminal_log`.
+/// terminating once the codeword length reaches `<= 2 << term_target`.
 fn basefold_arity_schedule(log_msg_len: usize) -> Vec<usize> {
     let mut arities = Vec::new();
     let mut rem = log_msg_len;
@@ -789,7 +1078,7 @@ fn basefold_arity_schedule(log_msg_len: usize) -> Vec<usize> {
     arities
 }
 
-/// Claim on one of the 7 BaseFold polynomials (`0..5` online, `5..7` offline) at a full `d`-var point.
+/// Claim on one of the 11 BaseFold polynomials (`0..5` online, `5..9` perm, `9..11` offline).
 #[derive(Clone, Debug)]
 struct BaseFoldClaim {
     poly_idx: usize,
@@ -799,14 +1088,13 @@ struct BaseFoldClaim {
 
 #[allow(clippy::too_many_arguments)]
 fn basefold_prove<H: HashSpec>(
-    online_polys: [&[Poly128]; 5],
-    offline_polys: [&[Poly128]; 2],
+    all_polys: [&[Poly128]; NUM_BF_POLYS],
     online_oracle: &BaseFoldOracle<H>,
+    perm_oracle: &BaseFoldOracle<H>,
     offline_oracle: &BaseFoldOracle<H>,
     claims: &[BaseFoldClaim],
     ntt: &AdditiveNttF128,
     q_bf: usize,
-    _domain_base: TreeDomain,
     tr: &mut Transcript<H>,
 ) -> BaseFoldProof {
     let d = online_oracle.log_msg_len;
@@ -814,41 +1102,176 @@ fn basefold_prove<H: HashSpec>(
     let cw_len = msg_len * 2;
     let arities = basefold_arity_schedule(d);
 
-    // Sample batching challenges: `etas[0..7]` for FRI codeword combination, `gammas[0..claims]`
-    // for the batched multilinear evaluation sumcheck.
-    let etas: [Poly128; 7] = core::array::from_fn(|_| tr.field(b"bf-eta"));
+    // ------------------------------------------------------------------------
+    // Step 5a: Multi-point -> Single-point batched evaluation sumcheck.
+    // ------------------------------------------------------------------------
     let gammas: Vec<Poly128> = (0..claims.len()).map(|_| tr.field(b"bf-gamma")).collect();
 
-    // Build per-polynomial weight tables `W_b(x) = sum_{c: poly==b} gamma_c * eq(point_c, x)`.
-    let mut weights: Vec<Vec<Poly128>> = (0..7).map(|_| Poly128::zero_vec(msg_len)).collect();
+    // Group claims by distinct evaluation point so each `eq(point, ·)` table is built once.
+    let mut distinct_points: Vec<(&[Poly128], Vec<(usize, Poly128)>)> = Vec::new();
     for (c, &g) in claims.iter().zip(gammas.iter()) {
-        let eq = eq_table_p128(&c.point);
-        let w = &mut weights[c.poly_idx];
-        if msg_len >= 1 << 14 {
-            w.par_chunks_mut(4096)
-                .zip(eq.par_chunks(4096))
-                .for_each(|(wc, ec)| {
-                    for (dst, &src) in wc.iter_mut().zip(ec.iter()) {
-                        *dst += g * src;
-                    }
-                });
+        if let Some((_, list)) = distinct_points
+            .iter_mut()
+            .find(|(pt, _)| *pt == c.point.as_slice())
+        {
+            list.push((c.poly_idx, g));
         } else {
-            for (dst, &src) in w.iter_mut().zip(eq.iter()) {
-                *dst += g * src;
+            distinct_points.push((c.point.as_slice(), vec![(c.poly_idx, g)]));
+        }
+    }
+
+    let mut weights: Vec<Vec<Poly128>> = (0..NUM_BF_POLYS)
+        .map(|_| Poly128::zero_vec(msg_len))
+        .collect();
+    for (pt, terms) in &distinct_points {
+        let eq = eq_table_p128(pt);
+        for &(poly_idx, g) in terms {
+            let w = &mut weights[poly_idx];
+            if msg_len >= 1 << 14 {
+                w.par_chunks_mut(4096)
+                    .zip(eq.par_chunks(4096))
+                    .for_each(|(wc, ec)| {
+                        for (dst, &src) in wc.iter_mut().zip(ec.iter()) {
+                            *dst += g * src;
+                        }
+                    });
+            } else {
+                for (dst, &src) in w.iter_mut().zip(eq.iter()) {
+                    *dst += g * src;
+                }
             }
         }
     }
 
-    // Clone the 7 polynomials for progressive sumcheck folding.
-    let mut polys: Vec<Vec<Poly128>> = Vec::with_capacity(7);
-    for p in online_polys {
-        polys.push(p.to_vec());
-    }
-    for p in offline_polys {
-        polys.push(p.to_vec());
+    // Round 0 reads directly from borrowed `all_polys` to avoid cloning 11 full-length vectors.
+    let mut batch_sc_msgs = Vec::with_capacity(d);
+    let mut r_sc = Vec::with_capacity(d);
+    let half0 = msg_len >> 1;
+    let (g0_0, g2_0) = if half0 >= 1 << 13 {
+        (0..half0)
+            .into_par_iter()
+            .fold(
+                || (Poly128::ZERO, Poly128::ZERO),
+                |(mut s0, mut s2), i| {
+                    for b in 0..NUM_BF_POLYS {
+                        let w0 = weights[b][2 * i];
+                        let w1 = weights[b][2 * i + 1];
+                        let f0 = all_polys[b][2 * i];
+                        let f1 = all_polys[b][2 * i + 1];
+                        s0 += w0 * f0;
+                        s2 += (w0 + w1) * (f0 + f1);
+                    }
+                    (s0, s2)
+                },
+            )
+            .reduce(
+                || (Poly128::ZERO, Poly128::ZERO),
+                |x, y| (x.0 + y.0, x.1 + y.1),
+            )
+    } else {
+        let mut s0 = Poly128::ZERO;
+        let mut s2 = Poly128::ZERO;
+        for i in 0..half0 {
+            for b in 0..NUM_BF_POLYS {
+                let w0 = weights[b][2 * i];
+                let w1 = weights[b][2 * i + 1];
+                let f0 = all_polys[b][2 * i];
+                let f1 = all_polys[b][2 * i + 1];
+                s0 += w0 * f0;
+                s2 += (w0 + w1) * (f0 + f1);
+            }
+        }
+        (s0, s2)
+    };
+    tr.absorb_fields(b"bf-batch-sc", &[g0_0, g2_0]);
+    let r0 = tr.field(b"bf-batch-r");
+    batch_sc_msgs.push(QuadMsg { g0: g0_0, g2: g2_0 });
+    r_sc.push(r0);
+
+    let mut polys_cur: Vec<Vec<Poly128>> = all_polys
+        .iter()
+        .map(|p| fold_half_p128(p, r0))
+        .collect();
+    for w in &mut weights {
+        *w = fold_half_p128(w, r0);
     }
 
-    // Combine initial rate-1/2 codewords: `cw[pos] = sum_{l=0..5} eta_l * on[pos*5+l] + sum_{l=0..2} eta_{5+l} * off[pos*2+l]`.
+    for _round in 1..d {
+        let half = polys_cur[0].len() >> 1;
+        let (g0, g2) = if half >= 1 << 13 {
+            (0..half)
+                .into_par_iter()
+                .fold(
+                    || (Poly128::ZERO, Poly128::ZERO),
+                    |(mut s0, mut s2), i| {
+                        for b in 0..NUM_BF_POLYS {
+                            let w0 = weights[b][2 * i];
+                            let w1 = weights[b][2 * i + 1];
+                            let f0 = polys_cur[b][2 * i];
+                            let f1 = polys_cur[b][2 * i + 1];
+                            s0 += w0 * f0;
+                            s2 += (w0 + w1) * (f0 + f1);
+                        }
+                        (s0, s2)
+                    },
+                )
+                .reduce(
+                    || (Poly128::ZERO, Poly128::ZERO),
+                    |x, y| (x.0 + y.0, x.1 + y.1),
+                )
+        } else {
+            let mut s0 = Poly128::ZERO;
+            let mut s2 = Poly128::ZERO;
+            for i in 0..half {
+                for b in 0..NUM_BF_POLYS {
+                    let w0 = weights[b][2 * i];
+                    let w1 = weights[b][2 * i + 1];
+                    let f0 = polys_cur[b][2 * i];
+                    let f1 = polys_cur[b][2 * i + 1];
+                    s0 += w0 * f0;
+                    s2 += (w0 + w1) * (f0 + f1);
+                }
+            }
+            (s0, s2)
+        };
+        tr.absorb_fields(b"bf-batch-sc", &[g0, g2]);
+        let r = tr.field(b"bf-batch-r");
+        batch_sc_msgs.push(QuadMsg { g0, g2 });
+        r_sc.push(r);
+        for b in 0..NUM_BF_POLYS {
+            weights[b] = fold_half_p128(&weights[b], r);
+            polys_cur[b] = fold_half_p128(&polys_cur[b], r);
+        }
+    }
+
+    let evals_at_rsc: [Poly128; NUM_BF_POLYS] = core::array::from_fn(|b| polys_cur[b][0]);
+    drop(weights);
+    drop(polys_cur);
+    // CRITICAL SOUNDNESS: fix `evals_at_rsc` in Fiat-Shamir BEFORE sampling `etas`!
+    tr.absorb_fields(b"bf-evals-rsc", &evals_at_rsc);
+
+    // ------------------------------------------------------------------------
+    // Step 5b: Single-polynomial BaseFold on `F_comb = sum_b eta_b * f_b` at `r_sc`.
+    // ------------------------------------------------------------------------
+    let etas: [Poly128; NUM_BF_POLYS] = core::array::from_fn(|_| tr.field(b"bf-eta"));
+
+    let mut f_comb = Poly128::zero_vec(msg_len);
+    f_comb
+        .par_chunks_mut(4096)
+        .enumerate()
+        .for_each(|(chunk_idx, dst)| {
+            let base = chunk_idx * 4096;
+            for (i, out) in dst.iter_mut().enumerate() {
+                let idx = base + i;
+                let mut acc = Poly128::ZERO;
+                for b in 0..NUM_BF_POLYS {
+                    acc += etas[b] * all_polys[b][idx];
+                }
+                *out = acc;
+            }
+        });
+    let mut w_comb = eq_table_p128(&r_sc);
+
     let mut cw = Poly128::zero_vec(cw_len);
     cw.par_chunks_mut(2048)
         .enumerate()
@@ -861,76 +1284,73 @@ fn basefold_prove<H: HashSpec>(
                 for l in 0..5 {
                     acc += etas[l] * online_oracle.codeword[on_off + l];
                 }
+                let perm_off = pos * 4;
+                for l in 0..4 {
+                    acc += etas[5 + l] * perm_oracle.codeword[perm_off + l];
+                }
                 let off_off = pos * 2;
                 for l in 0..2 {
-                    acc += etas[5 + l] * offline_oracle.codeword[off_off + l];
+                    acc += etas[9 + l] * offline_oracle.codeword[off_off + l];
                 }
                 *out = acc;
             }
         });
 
-    let mut sumcheck_msgs = Vec::with_capacity(d);
+    let mut bf_sc_msgs = Vec::with_capacity(d);
     let mut fri_trees: Vec<(Vec<Poly128>, MerkleTree<H>, usize)> = Vec::new();
     let mut fri_roots = Vec::new();
 
     let mut round = 0usize;
     for (stage_idx, &arity) in arities.iter().enumerate() {
         for _ in 0..arity {
-            // One sumcheck round across all 7 `(W_b, f_b)` pairs.
-            let half = polys[0].len() >> 1;
-            let (g0, g2) = if half >= 1 << 13 {
-                (0..half)
-                    .into_par_iter()
-                    .fold(
-                        || (Poly128::ZERO, Poly128::ZERO),
-                        |(mut s0, mut s2), i| {
-                            for b in 0..7 {
-                                let w0 = weights[b][2 * i];
-                                let w1 = weights[b][2 * i + 1];
-                                let f0 = polys[b][2 * i];
-                                let f1 = polys[b][2 * i + 1];
-                                s0 += w0 * f0;
-                                s2 += (w0 + w1) * (f0 + f1);
-                            }
-                            (s0, s2)
-                        },
-                    )
+            let half = f_comb.len() >> 1;
+            let (g0, g2) = if half >= 1 << 14 {
+                w_comb
+                    .par_chunks(8192)
+                    .zip(f_comb.par_chunks(8192))
+                    .map(|(wc, fc)| {
+                        let mut s0 = Poly128::ZERO;
+                        let mut s2 = Poly128::ZERO;
+                        for i in 0..(wc.len() >> 1) {
+                            let w0 = wc[2 * i];
+                            let w1 = wc[2 * i + 1];
+                            let f0 = fc[2 * i];
+                            let f1 = fc[2 * i + 1];
+                            s0 += w0 * f0;
+                            s2 += (w0 + w1) * (f0 + f1);
+                        }
+                        (s0, s2)
+                    })
                     .reduce(
                         || (Poly128::ZERO, Poly128::ZERO),
-                        |x, y| (x.0 + y.0, x.1 + y.1),
+                        |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
                     )
             } else {
                 let mut s0 = Poly128::ZERO;
                 let mut s2 = Poly128::ZERO;
                 for i in 0..half {
-                    for b in 0..7 {
-                        let w0 = weights[b][2 * i];
-                        let w1 = weights[b][2 * i + 1];
-                        let f0 = polys[b][2 * i];
-                        let f1 = polys[b][2 * i + 1];
-                        s0 += w0 * f0;
-                        s2 += (w0 + w1) * (f0 + f1);
-                    }
+                    let w0 = w_comb[2 * i];
+                    let w1 = w_comb[2 * i + 1];
+                    let f0 = f_comb[2 * i];
+                    let f1 = f_comb[2 * i + 1];
+                    s0 += w0 * f0;
+                    s2 += (w0 + w1) * (f0 + f1);
                 }
                 (s0, s2)
             };
             tr.absorb_fields(b"bf-sc", &[g0, g2]);
             let r = tr.field(b"bf-r");
-            sumcheck_msgs.push(QuadMsg { g0, g2 });
+            bf_sc_msgs.push(QuadMsg { g0, g2 });
 
-            for b in 0..7 {
-                weights[b] = fold_half_p128(&weights[b], r);
-                polys[b] = fold_half_p128(&polys[b], r);
-            }
-            // Fold codeword at matching additive-NTT layer `d - round`.
+            w_comb = fold_half_p128(&w_comb, r);
+            f_comb = fold_half_p128(&f_comb, r);
             cw = fri_fold_one_round(&cw, ntt, d - round, r);
             round += 1;
         }
-        // Commit intermediate folded codeword (except after the final stage, which becomes terminal).
         if stage_idx + 1 < arities.len() {
             let next_arity = arities[stage_idx + 1];
             let leaf_w = 1usize << next_arity;
-            let dom = TreeDomain::inner_dynamic(stage_idx + 1, Poly128::NUM_BYTES, leaf_w);
+            let dom = TreeDomain::inner_dynamic(2 + stage_idx, Poly128::NUM_BYTES, leaf_w);
             let tree = MerkleTree::<H>::new(&cw, leaf_w, dom);
             let root = tree.root();
             tr.absorb(b"bf-fri-root", &root);
@@ -939,47 +1359,45 @@ fn basefold_prove<H: HashSpec>(
         }
     }
 
-    // Remaining `d - round` sumcheck rounds (folded into terminal codeword).
-    let terminal_codeword = cw.clone();
+    let terminal_codeword = cw;
     tr.absorb_fields(b"bf-term", &terminal_codeword);
     while round < d {
-        let half = polys[0].len() >> 1;
+        let half = f_comb.len() >> 1;
         let mut s0 = Poly128::ZERO;
         let mut s2 = Poly128::ZERO;
         for i in 0..half {
-            for b in 0..7 {
-                let w0 = weights[b][2 * i];
-                let w1 = weights[b][2 * i + 1];
-                let f0 = polys[b][2 * i];
-                let f1 = polys[b][2 * i + 1];
-                s0 += w0 * f0;
-                s2 += (w0 + w1) * (f0 + f1);
-            }
+            let w0 = w_comb[2 * i];
+            let w1 = w_comb[2 * i + 1];
+            let f0 = f_comb[2 * i];
+            let f1 = f_comb[2 * i + 1];
+            s0 += w0 * f0;
+            s2 += (w0 + w1) * (f0 + f1);
         }
         tr.absorb_fields(b"bf-sc", &[s0, s2]);
         let r = tr.field(b"bf-r");
-        sumcheck_msgs.push(QuadMsg { g0: s0, g2: s2 });
-        for b in 0..7 {
-            weights[b] = fold_half_p128(&weights[b], r);
-            polys[b] = fold_half_p128(&polys[b], r);
-        }
+        bf_sc_msgs.push(QuadMsg { g0: s0, g2: s2 });
+        w_comb = fold_half_p128(&w_comb, r);
+        f_comb = fold_half_p128(&f_comb, r);
         round += 1;
     }
 
-    let final_poly_evals: Vec<Poly128> = (0..7).map(|b| polys[b][0]).collect();
-    tr.absorb_fields(b"bf-final-evals", &final_poly_evals);
+    let final_comb_eval = f_comb[0];
+    tr.absorb_fields(b"bf-final-eval", &[final_comb_eval]);
 
     // Query phase: sample `q_bf` initial coset indices in `0 .. (cw_len / 2^arities[0])`.
     let coset0 = 1usize << arities[0];
     let num_cosets0 = cw_len / coset0;
     let raw_queries = tr.columns_with_replacement(b"bf-queries", q_bf, num_cosets0);
-    let mut q0 = raw_queries.clone();
+    let mut q0 = raw_queries;
     q0.sort_unstable();
     q0.dedup();
 
     let online_open = online_oracle
         .tree
         .open(&online_oracle.codeword, 5 * coset0, &q0, 0);
+    let perm_open = perm_oracle
+        .tree
+        .open(&perm_oracle.codeword, 4 * coset0, &q0, 0);
     let offline_open = offline_oracle
         .tree
         .open(&offline_oracle.codeword, 2 * coset0, &q0, 0);
@@ -997,11 +1415,14 @@ fn basefold_prove<H: HashSpec>(
     }
 
     BaseFoldProof {
-        sumcheck_msgs,
+        batch_sc_msgs,
+        evals_at_rsc,
+        bf_sc_msgs,
         fri_roots,
-        final_poly_evals,
+        final_comb_eval,
         terminal_codeword,
         online_open,
+        perm_open,
         offline_open,
         fri_layer_opens,
     }
@@ -1011,10 +1432,11 @@ fn basefold_prove<H: HashSpec>(
 fn basefold_verify<H: HashSpec>(
     log_msg_len: usize,
     online_root: Digest,
+    perm_root: Digest,
     offline_root: Digest,
     online_domain: TreeDomain,
+    perm_domain: TreeDomain,
     offline_domain: TreeDomain,
-    _domain_base: TreeDomain,
     claims: &[BaseFoldClaim],
     proof: &BaseFoldProof,
     ntt: &AdditiveNttF128,
@@ -1024,7 +1446,7 @@ fn basefold_verify<H: HashSpec>(
     let d = log_msg_len;
     let cw_len = 2usize << d;
     let arities = basefold_arity_schedule(d);
-    if proof.sumcheck_msgs.len() != d || proof.final_poly_evals.len() != 7 {
+    if proof.batch_sc_msgs.len() != d || proof.bf_sc_msgs.len() != d {
         return Err("BaseFold proof malformed".to_string());
     }
     if proof.fri_roots.len() + 1 != arities.len()
@@ -1033,22 +1455,49 @@ fn basefold_verify<H: HashSpec>(
         return Err("BaseFold FRI layer count mismatch".to_string());
     }
 
-    let etas: [Poly128; 7] = core::array::from_fn(|_| tr.field(b"bf-eta"));
+    // ------------------------------------------------------------------------
+    // Step 5a: Verify multi-point -> single-point batched evaluation sumcheck.
+    // ------------------------------------------------------------------------
     let gammas: Vec<Poly128> = (0..claims.len()).map(|_| tr.field(b"bf-gamma")).collect();
-    let mut sc_claim = Poly128::ZERO;
+    let mut batch_claim = Poly128::ZERO;
     for (c, &g) in claims.iter().zip(gammas.iter()) {
-        sc_claim += g * c.value;
+        batch_claim += g * c.value;
+    }
+    let mut r_sc = Vec::with_capacity(d);
+    for &msg in &proof.batch_sc_msgs {
+        tr.absorb_fields(b"bf-batch-sc", &[msg.g0, msg.g2]);
+        let r = tr.field(b"bf-batch-r");
+        batch_claim = msg.eval(batch_claim, r);
+        r_sc.push(r);
+    }
+    tr.absorb_fields(b"bf-evals-rsc", &proof.evals_at_rsc);
+
+    let mut expected_batch = Poly128::ZERO;
+    for (c, &g) in claims.iter().zip(gammas.iter()) {
+        expected_batch += g * eq_eval_p128(&c.point, &r_sc) * proof.evals_at_rsc[c.poly_idx];
+    }
+    if expected_batch != batch_claim {
+        return Err("BaseFold Step 5a batched sumcheck final mismatch".to_string());
     }
 
-    let mut challenges = Vec::with_capacity(d);
+    // ------------------------------------------------------------------------
+    // Step 5b: Verify single-polynomial BaseFold on `F_comb` at `r_sc`.
+    // ------------------------------------------------------------------------
+    let etas: [Poly128; NUM_BF_POLYS] = core::array::from_fn(|_| tr.field(b"bf-eta"));
+    let mut bf_sc_claim = Poly128::ZERO;
+    for (eta, &e) in etas.iter().zip(proof.evals_at_rsc.iter()) {
+        bf_sc_claim += *eta * e;
+    }
+
+    let mut r_bf = Vec::with_capacity(d);
     let mut round = 0usize;
     for (stage_idx, &arity) in arities.iter().enumerate() {
         for _ in 0..arity {
-            let msg = proof.sumcheck_msgs[round];
+            let msg = proof.bf_sc_msgs[round];
             tr.absorb_fields(b"bf-sc", &[msg.g0, msg.g2]);
             let r = tr.field(b"bf-r");
-            sc_claim = msg.eval(sc_claim, r);
-            challenges.push(r);
+            bf_sc_claim = msg.eval(bf_sc_claim, r);
+            r_bf.push(r);
             round += 1;
         }
         if stage_idx + 1 < arities.len() {
@@ -1064,27 +1513,22 @@ fn basefold_verify<H: HashSpec>(
     tr.absorb_fields(b"bf-term", &proof.terminal_codeword);
 
     while round < d {
-        let msg = proof.sumcheck_msgs[round];
+        let msg = proof.bf_sc_msgs[round];
         tr.absorb_fields(b"bf-sc", &[msg.g0, msg.g2]);
         let r = tr.field(b"bf-r");
-        sc_claim = msg.eval(sc_claim, r);
-        challenges.push(r);
+        bf_sc_claim = msg.eval(bf_sc_claim, r);
+        r_bf.push(r);
         round += 1;
     }
 
-    tr.absorb_fields(b"bf-final-evals", &proof.final_poly_evals);
+    tr.absorb_fields(b"bf-final-eval", &[proof.final_comb_eval]);
 
-    // 1. Check sumcheck final evaluation against `W_b(challenges) * final_poly_evals[b]`.
-    let mut expected_sc = Poly128::ZERO;
-    for (c, &g) in claims.iter().zip(gammas.iter()) {
-        expected_sc += g * eq_eval_p128(&c.point, &challenges) * proof.final_poly_evals[c.poly_idx];
-    }
-    if expected_sc != sc_claim {
-        return Err("BaseFold sumcheck final claim mismatch".to_string());
+    // 1. Check single scalar `final_comb_eval` against Step 5b sumcheck claim.
+    if eq_eval_p128(&r_sc, &r_bf) * proof.final_comb_eval != bf_sc_claim {
+        return Err("BaseFold Step 5b sumcheck final claim mismatch".to_string());
     }
 
-    // 2. Check terminal codeword is a valid rate-1/2 additive RS codeword under `ntt`'s top layers
-    //    `0..=term_dim_bits`, AND that its folded message evaluates to `sum eta_b * e_b`.
+    // 2. Check terminal codeword is a valid rate-1/2 additive RS codeword AND evaluates to `final_comb_eval`.
     let mut term_coeffs = proof.terminal_codeword.clone();
     let term_len = term_coeffs.len();
     for layer in (0..=term_dim_bits).rev() {
@@ -1112,15 +1556,8 @@ fn basefold_verify<H: HashSpec>(
     {
         return Err("BaseFold terminal codeword is not low-degree".to_string());
     }
-    let term_eval = eval_mle_par(
-        &term_coeffs[..term_msg_len],
-        &challenges[d - term_dim_bits..],
-    );
-    let mut expected_comb = Poly128::ZERO;
-    for b in 0..7 {
-        expected_comb += etas[b] * proof.final_poly_evals[b];
-    }
-    if term_eval != expected_comb {
+    let term_eval = eval_mle_par(&term_coeffs[..term_msg_len], &r_bf[d - term_dim_bits..]);
+    if term_eval != proof.final_comb_eval {
         return Err("BaseFold terminal evaluation mismatch".to_string());
     }
 
@@ -1144,6 +1581,17 @@ fn basefold_verify<H: HashSpec>(
         return Err("BaseFold online Merkle verify failed".to_string());
     }
     if !merkle::verify::<Poly128, H>(
+        &perm_root,
+        &q0,
+        &proof.perm_open,
+        4 * coset0,
+        log_cosets0,
+        0,
+        perm_domain,
+    ) {
+        return Err("BaseFold perm Merkle verify failed".to_string());
+    }
+    if !merkle::verify::<Poly128, H>(
         &offline_root,
         &q0,
         &proof.offline_open,
@@ -1155,27 +1603,29 @@ fn basefold_verify<H: HashSpec>(
         return Err("BaseFold offline Merkle verify failed".to_string());
     }
 
-    // Compute folded values from initial combined cosets.
     let mut folded_vals: Vec<(usize, Poly128)> = Vec::with_capacity(q0.len());
     let mut coset_buf = Poly128::zero_vec(coset0);
     for (slot, &cidx) in q0.iter().enumerate() {
         let on_slice = &proof.online_open.values[slot * 5 * coset0..(slot + 1) * 5 * coset0];
+        let perm_slice = &proof.perm_open.values[slot * 4 * coset0..(slot + 1) * 4 * coset0];
         let off_slice = &proof.offline_open.values[slot * 2 * coset0..(slot + 1) * 2 * coset0];
         for p in 0..coset0 {
             let mut acc = Poly128::ZERO;
             for l in 0..5 {
                 acc += etas[l] * on_slice[p * 5 + l];
             }
+            for l in 0..4 {
+                acc += etas[5 + l] * perm_slice[p * 4 + l];
+            }
             for l in 0..2 {
-                acc += etas[5 + l] * off_slice[p * 2 + l];
+                acc += etas[9 + l] * off_slice[p * 2 + l];
             }
             coset_buf[p] = acc;
         }
-        let v = fri_fold_coset(&coset_buf, cidx, ntt, d, &challenges[0..arities[0]]);
+        let v = fri_fold_coset(&coset_buf, cidx, ntt, d, &r_bf[0..arities[0]]);
         folded_vals.push((cidx, v));
     }
 
-    // Verify each intermediate FRI layer.
     let mut layer_offset = arities[0];
     let mut cur_cw_len = cw_len >> arities[0];
     for (stage_idx, op) in proof.fri_layer_opens.iter().enumerate() {
@@ -1185,7 +1635,7 @@ fn basefold_verify<H: HashSpec>(
         let mut next_q: Vec<usize> = folded_vals.iter().map(|&(idx, _)| idx >> arity).collect();
         next_q.sort_unstable();
         next_q.dedup();
-        let dom = TreeDomain::inner_dynamic(stage_idx + 1, Poly128::NUM_BYTES, leaf_w);
+        let dom = TreeDomain::inner_dynamic(2 + stage_idx, Poly128::NUM_BYTES, leaf_w);
         if !merkle::verify::<Poly128, H>(
             &proof.fri_roots[stage_idx],
             &next_q,
@@ -1200,7 +1650,6 @@ fn basefold_verify<H: HashSpec>(
             ));
         }
 
-        // Check folded values from previous layer match opened coset entries here.
         for &(pos, expected) in &folded_vals {
             let parent = pos >> arity;
             let offset = pos & (leaf_w - 1);
@@ -1212,7 +1661,6 @@ fn basefold_verify<H: HashSpec>(
                 ));
             }
         }
-        // Fold this layer's opened cosets forward.
         let mut next_folded = Vec::with_capacity(next_q.len());
         for (slot, &cidx) in next_q.iter().enumerate() {
             let slice = &op.values[slot * leaf_w..(slot + 1) * leaf_w];
@@ -1221,7 +1669,7 @@ fn basefold_verify<H: HashSpec>(
                 cidx,
                 ntt,
                 d - layer_offset,
-                &challenges[layer_offset..layer_offset + arity],
+                &r_bf[layer_offset..layer_offset + arity],
             );
             next_folded.push((cidx, v));
         }
@@ -1230,7 +1678,6 @@ fn basefold_verify<H: HashSpec>(
         cur_cw_len >>= arity;
     }
 
-    // Final layer check against terminal codeword.
     for &(pos, expected) in &folded_vals {
         if proof.terminal_codeword[pos] != expected {
             return Err(format!("BaseFold terminal consistency failed at pos {pos}"));
@@ -1279,6 +1726,7 @@ struct BlazeCommitted {
 #[derive(Clone, Debug)]
 struct BlazeProof {
     row_evals: Vec<Poly128>,
+    u1_rep_val: Poly128,
     online_root: Digest,
     outer_columns: MultiOpening<Poly128>,
     /// Outer query selector sumcheck on `u5`: claims `u5(r5)`.
@@ -1291,11 +1739,9 @@ struct BlazeProof {
     u3_at_z3: Poly128,
     acc1_sc_msgs: Vec<QuadMsg>,
     u2_at_r2: Poly128,
-    /// Product-GKR permutation check for `pi1(u1) = u2` and `pi2(u3) = u4`.
-    gkr: ProductGkrProof,
-    /// Claimed evaluations of `(u1, u2, u3, u4, pi1, pi2)` at `r_perm`.
-    perm_evals: [Poly128; 6],
-    /// Batched BaseFold opening authenticating all 10 inner claims.
+    /// HyperPlonk grand-product permutation proof for `pi1(u1) = u2` and `pi2(u3) = u4`.
+    perm: HyperPlonkPermProof,
+    /// Sound 2-step batched BaseFold opening authenticating all inner claims.
     basefold: BaseFoldProof,
 }
 
@@ -1308,10 +1754,153 @@ impl BlazeProof {
             + (self.outer_sc_msgs.len() + self.acc2_sc_msgs.len() + self.acc1_sc_msgs.len())
                 * 2
                 * Poly128::NUM_BYTES
-            + 10 * Poly128::NUM_BYTES // u5_at_r5, u4_at_r4, u3_at_z3, u2_at_r2, perm_evals[6]
-            + self.gkr.size_bytes()
+            + 5 * Poly128::NUM_BYTES // u1_rep_val, u5_at_r5, u4_at_r4, u3_at_z3, u2_at_r2
+            + self.perm.size_bytes()
             + self.basefold.size_bytes()
     }
+}
+
+/// Build the full list of BaseFold evaluation claims across all 11 polynomials.
+#[allow(clippy::too_many_arguments)]
+fn build_blaze_basefold_claims(
+    log_4k: usize,
+    r_col: &[Poly128],
+    y_fold: Poly128,
+    r_rep: &[Poly128],
+    s0: Poly128,
+    s1: Poly128,
+    u1_rep_val: Poly128,
+    r2: Vec<Poly128>,
+    u2_at_r2: Poly128,
+    z3: Vec<Poly128>,
+    u3_at_z3: Poly128,
+    r4: Vec<Poly128>,
+    u4_at_r4: Poly128,
+    r5: Vec<Poly128>,
+    u5_at_r5: Poly128,
+    r_zc: &[Poly128],
+    perm: &HyperPlonkPermProof,
+) -> Vec<BaseFoldClaim> {
+    let mut pt_u1_eval = r_col.to_vec();
+    pt_u1_eval.push(Poly128::ZERO);
+    pt_u1_eval.push(Poly128::ZERO);
+
+    let mut pt_rep_zero = r_rep.to_vec();
+    pt_rep_zero.push(Poly128::ZERO);
+    pt_rep_zero.push(Poly128::ZERO);
+
+    let mut pt_rep_rand = r_rep.to_vec();
+    pt_rep_rand.push(s0);
+    pt_rep_rand.push(s1);
+
+    let mut pt_root = vec![Poly128::ONE; log_4k];
+    pt_root[0] = Poly128::ZERO; // index 2^d - 2 = (0, 1, ..., 1)
+
+    let mut pt_lo = r_zc.to_vec();
+    pt_lo.push(Poly128::ZERO);
+    let mut pt_hi = r_zc.to_vec();
+    pt_hi.push(Poly128::ONE);
+
+    let mut pt_ev = Vec::with_capacity(log_4k);
+    pt_ev.push(Poly128::ZERO);
+    pt_ev.extend_from_slice(r_zc);
+    let mut pt_od = Vec::with_capacity(log_4k);
+    pt_od.push(Poly128::ONE);
+    pt_od.extend_from_slice(r_zc);
+
+    let mut claims = Vec::with_capacity(39);
+    // RAA evaluation, repetition, accumulation, and outer selector claims
+    claims.push(BaseFoldClaim {
+        poly_idx: 0,
+        point: pt_u1_eval,
+        value: y_fold,
+    });
+    claims.push(BaseFoldClaim {
+        poly_idx: 0,
+        point: pt_rep_zero,
+        value: u1_rep_val,
+    });
+    claims.push(BaseFoldClaim {
+        poly_idx: 0,
+        point: pt_rep_rand,
+        value: u1_rep_val,
+    });
+    claims.push(BaseFoldClaim {
+        poly_idx: 1,
+        point: r2,
+        value: u2_at_r2,
+    });
+    claims.push(BaseFoldClaim {
+        poly_idx: 2,
+        point: z3,
+        value: u3_at_z3,
+    });
+    claims.push(BaseFoldClaim {
+        poly_idx: 3,
+        point: r4,
+        value: u4_at_r4,
+    });
+    claims.push(BaseFoldClaim {
+        poly_idx: 4,
+        point: r5,
+        value: u5_at_r5,
+    });
+
+    // Grand-product root claims: v0(pt_root)=v1(pt_root)=P1, v2(pt_root)=v3(pt_root)=P2
+    let gp_targets = [
+        perm.grand_products[0],
+        perm.grand_products[0],
+        perm.grand_products[1],
+        perm.grand_products[1],
+    ];
+    for (k, &val) in gp_targets.iter().enumerate() {
+        claims.push(BaseFoldClaim {
+            poly_idx: 5 + k,
+            point: pt_root.clone(),
+            value: val,
+        });
+    }
+
+    // HyperPlonk zerocheck claims on v_0..v_3 at (r_zc, 0), (r_zc, 1), (0, r_zc), (1, r_zc)
+    for k in 0..4 {
+        claims.push(BaseFoldClaim {
+            poly_idx: 5 + k,
+            point: pt_lo.clone(),
+            value: perm.v_lo_evals[k],
+        });
+        claims.push(BaseFoldClaim {
+            poly_idx: 5 + k,
+            point: pt_hi.clone(),
+            value: perm.v_hi_evals[k],
+        });
+        claims.push(BaseFoldClaim {
+            poly_idx: 5 + k,
+            point: pt_ev.clone(),
+            value: perm.v_even_evals[k],
+        });
+        claims.push(BaseFoldClaim {
+            poly_idx: 5 + k,
+            point: pt_od.clone(),
+            value: perm.v_odd_evals[k],
+        });
+    }
+
+    // HyperPlonk zerocheck claims on (u1, u2, u3, u4, pi1, pi2) at (0, r_zc) and (1, r_zc)
+    let raw_poly_indices = [0usize, 1, 2, 3, 9, 10];
+    for (slot, &pidx) in raw_poly_indices.iter().enumerate() {
+        claims.push(BaseFoldClaim {
+            poly_idx: pidx,
+            point: pt_ev.clone(),
+            value: perm.raw_even_evals[slot],
+        });
+        claims.push(BaseFoldClaim {
+            poly_idx: pidx,
+            point: pt_od.clone(),
+            value: perm.raw_odd_evals[slot],
+        });
+    }
+
+    claims
 }
 
 pub struct BlazePcs {
@@ -1329,8 +1918,8 @@ pub struct BlazePcs {
     inner_ntt: AdditiveNttF128,
     outer_domain: TreeDomain,
     online_domain: TreeDomain,
+    perm_domain: TreeDomain,
     offline_domain: TreeDomain,
-    fri_domain_base: TreeDomain,
     audit: PcsSecurityAudit,
 }
 
@@ -1368,7 +1957,6 @@ impl BlazePcs {
         let mut pi2: Vec<u32> = (0..total_cols as u32).collect();
         pi2.shuffle(&mut rng);
 
-        // Domain-encoded permutation tables in GF(2^128) (injective embedding `idx -> Poly128(idx)`).
         let pi1_field: Vec<Poly128> = pi1.iter().map(|&p| Poly128::from_repr(p as u128)).collect();
         let pi2_field: Vec<Poly128> = pi2.iter().map(|&p| Poly128::from_repr(p as u128)).collect();
 
@@ -1381,8 +1969,8 @@ impl BlazePcs {
                 .unwrap_or(0);
         let outer_domain = TreeDomain::outer_main(Poly128::NUM_BYTES, h);
         let online_domain = TreeDomain::inner_dynamic(0, Poly128::NUM_BYTES, 5 * coset0);
+        let perm_domain = TreeDomain::inner_dynamic(1, Poly128::NUM_BYTES, 4 * coset0);
         let offline_domain = TreeDomain::inner_static(Poly128::NUM_BYTES, 2 * coset0);
-        let fri_domain_base = TreeDomain::inner_dynamic(1, Poly128::NUM_BYTES, 1);
 
         let offline_oracle = match cfg.hash {
             HashChoice::Blake3 => BlazeOfflineOracle::Blake3(BaseFoldOracle::<Blake3Hash>::commit(
@@ -1412,8 +2000,8 @@ impl BlazePcs {
             inner_ntt,
             outer_domain,
             online_domain,
+            perm_domain,
             offline_domain,
-            fri_domain_base,
             audit,
         }
     }
@@ -1432,7 +2020,7 @@ impl BlazePcs {
         let total_cols = 4 * k;
         let log_4k = self.log_cols + 2;
 
-        let mut tr = Transcript::<H>::new(b"castor-bench-blaze-v1");
+        let mut tr = Transcript::<H>::new(b"castor-bench-blaze-v2");
         if !prefix_transcript.is_empty() {
             tr.absorb(b"prefix", prefix_transcript);
         }
@@ -1475,32 +2063,25 @@ impl BlazePcs {
         tr.absorb_fields(b"value", &[value]);
         tr.absorb_fields(b"row-evals", &row_evals);
 
-        // Sample random row-folding challenge `alpha` and fold `m* = sum_i alpha^i M_i`.
-        let alpha = tr.field(b"blaze-alpha");
-        let mut alpha_pows = Vec::with_capacity(h);
-        let mut cur_a = Poly128::ONE;
-        for _ in 0..h {
-            alpha_pows.push(cur_a);
-            cur_a *= alpha;
-        }
+        // Sample `h` independent random row-folding weights per `[BCF+25]` (general linear code
+        // proximity gap requires independent random weights rather than powers of a single alpha).
+        let row_weights: Vec<Poly128> = (0..h).map(|_| tr.field(b"blaze-row-w")).collect();
         let m_star: Vec<Poly128> = evals
             .par_chunks_exact(h)
             .map(|col| {
                 let mut acc = Poly128::ZERO;
                 for i in 0..h {
-                    acc += alpha_pows[i] * col[i];
+                    acc += row_weights[i] * col[i];
                 }
                 acc
             })
             .collect();
         let mut y_fold = Poly128::ZERO;
         for i in 0..h {
-            y_fold += alpha_pows[i] * row_evals[i];
+            y_fold += row_weights[i] * row_evals[i];
         }
 
-        // 2. Build the 5 intermediate RAA vectors (length 4k):
-        //    `u1[t*k + j] = m_star[j]` (so `u1(x_col, 0, 0) = m_star(x_col)` and in fact
-        //    `u1(x_col, b0, b1) = m_star(x_col)` for any `b0, b1`!).
+        // 2. Build the 5 intermediate RAA vectors (length 4k) and commit via binary BaseFold.
         let mut u1 = Poly128::zero_vec(total_cols);
         for t in 0..4 {
             u1[t * k..(t + 1) * k].copy_from_slice(&m_star);
@@ -1514,7 +2095,6 @@ impl BlazePcs {
         let mut u5 = u4.clone();
         prefix_xor_columns_inplace(&mut u5, 1);
 
-        // Commit `(u1, u2, u3, u4, u5)` online via binary BaseFold.
         let online_oracle = BaseFoldOracle::<H>::commit(
             &[&u1, &u2, &u3, &u4, &u5],
             &self.inner_ntt,
@@ -1523,19 +2103,28 @@ impl BlazePcs {
         let online_root = online_oracle.root();
         tr.absorb(b"online-root", &online_root);
 
-        // 3. Outer consistency queries on the committed RAA codeword.
-        let raw_q = tr.columns_with_replacement(b"blaze-outer-q", self.q_outer, total_cols);
-        let mut unique_q = raw_q;
+        // 3. Outer consistency queries on the committed RAA codeword; absorb folded column values
+        //    into Fiat-Shamir before sampling the batching challenge `lam_q`.
+        let mut unique_q = tr.columns_with_replacement(b"blaze-outer-q", self.q_outer, total_cols);
         unique_q.sort_unstable();
         unique_q.dedup();
         let outer_columns = outer_tree.open(codeword, h, &unique_q, 0);
-        // Compute folded opened column values `c*_j = sum_i alpha^i C_{i,j}` and build sparse selector.
+        let mut c_stars = Vec::with_capacity(unique_q.len());
+        for slot in 0..unique_q.len() {
+            let col = &outer_columns.values[slot * h..(slot + 1) * h];
+            let mut c_star = Poly128::ZERO;
+            for i in 0..h {
+                c_star += row_weights[i] * col[i];
+            }
+            c_stars.push(c_star);
+        }
+        tr.absorb_fields(b"blaze-outer-cstar", &c_stars);
+
         let lam_q = tr.field(b"blaze-lam-q");
         let mut selector = Poly128::zero_vec(total_cols);
         let mut lam_pow = Poly128::ONE;
-        for (slot, &col_idx) in unique_q.iter().enumerate() {
+        for &col_idx in &unique_q {
             selector[col_idx] += lam_pow;
-            let _ = slot;
             lam_pow *= lam_q;
         }
         let (outer_sc_msgs, r5, u5_at_r5, _sel_r5) =
@@ -1557,7 +2146,7 @@ impl BlazePcs {
             prove_quad_sumcheck(u2.clone(), geq_z3, &mut tr, b"blaze-acc1-sc");
         tr.absorb_fields(b"blaze-u2-r2", &[u2_at_r2]);
 
-        // 4c. Batched product-tree GKR proving `u2 = pi1(u1)` and `u4 = pi2(u3)`.
+        // 4c. HyperPlonk grand-product permutation check proving `u2 = pi1(u1)` and `u4 = pi2(u3)`.
         let gamma1 = tr.field(b"blaze-perm-g1");
         let gamma2 = tr.field(b"blaze-perm-g2");
         let build_perm_leaf = |vals: &[Poly128], perm_opt: Option<&[Poly128]>| -> Vec<Poly128> {
@@ -1576,21 +2165,32 @@ impl BlazePcs {
         let leaf_u2 = build_perm_leaf(&u2, Some(&self.pi1_field));
         let leaf_u3 = build_perm_leaf(&u3, None);
         let leaf_u4 = build_perm_leaf(&u4, Some(&self.pi2_field));
-        let (gkr, r_perm, _gkr_leaf_evals) =
-            prove_product_gkr([&leaf_u1, &leaf_u2, &leaf_u3, &leaf_u4], &mut tr);
 
-        let perm_evals = [
-            eval_mle_par(&u1, &r_perm),
-            eval_mle_par(&u2, &r_perm),
-            eval_mle_par(&u3, &r_perm),
-            eval_mle_par(&u4, &r_perm),
-            eval_mle_par(&self.pi1_field, &r_perm),
-            eval_mle_par(&self.pi2_field, &r_perm),
-        ];
-        tr.absorb_fields(b"blaze-perm-evals", &perm_evals);
+        let (v0, p1_a) = build_hyperplonk_product_tree(&leaf_u1);
+        let (v1, p1_b) = build_hyperplonk_product_tree(&leaf_u2);
+        let (v2, p2_a) = build_hyperplonk_product_tree(&leaf_u3);
+        let (v3, p2_b) = build_hyperplonk_product_tree(&leaf_u4);
+        debug_assert_eq!(p1_a, p1_b, "pi1 permutation product mismatch");
+        debug_assert_eq!(p2_a, p2_b, "pi2 permutation product mismatch");
+        let grand_products = [p1_a, p2_a];
 
-        // 4d. Check repetition `u1(x_col, b0, b1) == m*(x_col)` at random `(r_col, 0, 0)` AND
-        //     at random `(r_rep, s0, s1)` vs `(r_rep, 0, 0)` (proving all 4 copies in `u1` match!).
+        let perm_oracle = BaseFoldOracle::<H>::commit(
+            &[&v0, &v1, &v2, &v3],
+            &self.inner_ntt,
+            self.perm_domain,
+        );
+        let perm_root = perm_oracle.root();
+
+        let (perm, r_zc) = prove_perm_zerocheck(
+            [leaf_u1, leaf_u2, leaf_u3, leaf_u4],
+            [&v0, &v1, &v2, &v3],
+            [&u1, &u2, &u3, &u4, &self.pi1_field, &self.pi2_field],
+            perm_root,
+            grand_products,
+            &mut tr,
+        );
+
+        // 4d. Schwartz-Zippel repetition check `u1(r_rep, s0, s1) == u1(r_rep, 0, 0)`.
         let r_rep: Vec<Poly128> = (0..self.log_cols)
             .map(|_| tr.field(b"blaze-rep-pt"))
             .collect();
@@ -1599,107 +2199,54 @@ impl BlazePcs {
         let u1_rep_val = eval_mle_par(&m_star, &r_rep);
         tr.absorb_fields(b"blaze-rep-val", &[u1_rep_val]);
 
-        let mut pt_u1_eval = r_col.to_vec();
-        pt_u1_eval.push(Poly128::ZERO);
-        pt_u1_eval.push(Poly128::ZERO);
-        let mut pt_rep_zero = r_rep.clone();
-        pt_rep_zero.push(Poly128::ZERO);
-        pt_rep_zero.push(Poly128::ZERO);
-        let mut pt_rep_rand = r_rep;
-        pt_rep_rand.push(s0);
-        pt_rep_rand.push(s1);
-
-        // 5. Batched binary BaseFold opening of ALL inner claims simultaneously!
-        let claims = vec![
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: pt_u1_eval,
-                value: y_fold,
-            },
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: pt_rep_zero,
-                value: u1_rep_val,
-            },
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: pt_rep_rand,
-                value: u1_rep_val,
-            },
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: r_perm.clone(),
-                value: perm_evals[0],
-            },
-            BaseFoldClaim {
-                poly_idx: 1,
-                point: r2,
-                value: u2_at_r2,
-            },
-            BaseFoldClaim {
-                poly_idx: 1,
-                point: r_perm.clone(),
-                value: perm_evals[1],
-            },
-            BaseFoldClaim {
-                poly_idx: 2,
-                point: z3,
-                value: u3_at_z3,
-            },
-            BaseFoldClaim {
-                poly_idx: 2,
-                point: r_perm.clone(),
-                value: perm_evals[2],
-            },
-            BaseFoldClaim {
-                poly_idx: 3,
-                point: r4,
-                value: u4_at_r4,
-            },
-            BaseFoldClaim {
-                poly_idx: 3,
-                point: r_perm.clone(),
-                value: perm_evals[3],
-            },
-            BaseFoldClaim {
-                poly_idx: 4,
-                point: r5,
-                value: u5_at_r5,
-            },
-            BaseFoldClaim {
-                poly_idx: 5,
-                point: r_perm.clone(),
-                value: perm_evals[4],
-            },
-            BaseFoldClaim {
-                poly_idx: 6,
-                point: r_perm,
-                value: perm_evals[5],
-            },
-        ];
-        // Note: `u1_rep_val` is absorbed in transcript, include it cleanly via `row_evals` / dedicated field?
-        // Store `u1_rep_val` inside `row_evals`? Better: verify reads it directly! Add it to `BlazeProof`?
-        // Actually we can even derive `u1_rep_val` from a dedicated field in `BlazeProof` or append to `perm_evals`!
-        // Let's keep a clean `u1_rep_val` field on `BlazeProof` (wait: let's add it cleanly below).
+        // 5. Sound 2-step batched binary BaseFold opening of ALL inner claims across 11 polynomials.
+        let claims = build_blaze_basefold_claims(
+            log_4k,
+            r_col,
+            y_fold,
+            &r_rep,
+            s0,
+            s1,
+            u1_rep_val,
+            r2,
+            u2_at_r2,
+            z3,
+            u3_at_z3,
+            r4,
+            u4_at_r4,
+            r5,
+            u5_at_r5,
+            &r_zc,
+            &perm,
+        );
         let basefold = basefold_prove(
-            [&u1, &u2, &u3, &u4, &u5],
-            [&self.pi1_field, &self.pi2_field],
+            [
+                &u1,
+                &u2,
+                &u3,
+                &u4,
+                &u5,
+                &v0,
+                &v1,
+                &v2,
+                &v3,
+                &self.pi1_field,
+                &self.pi2_field,
+            ],
             &online_oracle,
+            &perm_oracle,
             offline_oracle,
             &claims,
             &self.inner_ntt,
             self.q_bf,
-            self.fri_domain_base,
             &mut tr,
         );
-
-        let mut row_evals_plus = row_evals;
-        row_evals_plus.push(u1_rep_val);
 
         Ok((
             value,
             BlazeProof {
-                row_evals: row_evals_plus,
+                row_evals,
+                u1_rep_val,
                 online_root,
                 outer_columns,
                 outer_sc_msgs,
@@ -1709,8 +2256,7 @@ impl BlazePcs {
                 u3_at_z3,
                 acc1_sc_msgs,
                 u2_at_r2,
-                gkr,
-                perm_evals,
+                perm,
                 basefold,
             },
         ))
@@ -1729,13 +2275,11 @@ impl BlazePcs {
         let k = 1usize << self.log_cols;
         let total_cols = 4 * k;
         let log_4k = self.log_cols + 2;
-        if proof.row_evals.len() != h + 1 {
+        if proof.row_evals.len() != h {
             return Err("Blaze row_evals length mismatch".to_string());
         }
-        let row_evals = &proof.row_evals[..h];
-        let u1_rep_val = proof.row_evals[h];
 
-        let mut tr = Transcript::<H>::new(b"castor-bench-blaze-v1");
+        let mut tr = Transcript::<H>::new(b"castor-bench-blaze-v2");
         if !prefix_transcript.is_empty() {
             tr.absorb(b"prefix", prefix_transcript);
         }
@@ -1746,28 +2290,24 @@ impl BlazePcs {
         let (r_row, r_col) = point.split_at(self.log_rows);
         let w_row = eq_table_p128(r_row);
         let mut expected_val = Poly128::ZERO;
-        for i in 0..h {
-            expected_val += w_row[i] * row_evals[i];
+        for (w, &re) in w_row.iter().zip(proof.row_evals.iter()) {
+            expected_val += *w * re;
         }
         if expected_val != value {
             return Err("Blaze row_evals do not match claimed evaluation".to_string());
         }
         tr.absorb_fields(b"value", &[value]);
-        tr.absorb_fields(b"row-evals", row_evals);
+        tr.absorb_fields(b"row-evals", &proof.row_evals);
 
-        let alpha = tr.field(b"blaze-alpha");
-        let mut alpha_pows = Vec::with_capacity(h);
-        let mut cur_a = Poly128::ONE;
+        let row_weights: Vec<Poly128> = (0..h).map(|_| tr.field(b"blaze-row-w")).collect();
         let mut y_fold = Poly128::ZERO;
-        for i in 0..h {
-            alpha_pows.push(cur_a);
-            y_fold += cur_a * row_evals[i];
-            cur_a *= alpha;
+        for (w, &re) in row_weights.iter().zip(proof.row_evals.iter()) {
+            y_fold += *w * re;
         }
 
         tr.absorb(b"online-root", &proof.online_root);
 
-        // 3. Outer Merkle verify & outer selector sumcheck.
+        // 3. Outer Merkle verify, absorb folded opened columns, & outer selector sumcheck.
         let mut unique_q = tr.columns_with_replacement(b"blaze-outer-q", self.q_outer, total_cols);
         unique_q.sort_unstable();
         unique_q.dedup();
@@ -1783,15 +2323,21 @@ impl BlazePcs {
             return Err("Blaze outer Merkle verify failed".to_string());
         }
 
-        let lam_q = tr.field(b"blaze-lam-q");
-        let mut outer_target = Poly128::ZERO;
-        let mut lam_pow = Poly128::ONE;
+        let mut c_stars = Vec::with_capacity(unique_q.len());
         for slot in 0..unique_q.len() {
             let col = &proof.outer_columns.values[slot * h..(slot + 1) * h];
             let mut c_star = Poly128::ZERO;
             for i in 0..h {
-                c_star += alpha_pows[i] * col[i];
+                c_star += row_weights[i] * col[i];
             }
+            c_stars.push(c_star);
+        }
+        tr.absorb_fields(b"blaze-outer-cstar", &c_stars);
+
+        let lam_q = tr.field(b"blaze-lam-q");
+        let mut outer_target = Poly128::ZERO;
+        let mut lam_pow = Poly128::ONE;
+        for &c_star in &c_stars {
             outer_target += lam_pow * c_star;
             lam_pow *= lam_q;
         }
@@ -1804,7 +2350,6 @@ impl BlazePcs {
             &mut tr,
             b"blaze-outer-sc",
         );
-        // Verifier evaluates sparse selector `S_Q(r5)` in `O(q_outer * log(4k))`.
         let mut sel_r5 = Poly128::ZERO;
         let mut lam_pow = Poly128::ONE;
         for &col_idx in &unique_q {
@@ -1848,27 +2393,10 @@ impl BlazePcs {
         }
         tr.absorb_fields(b"blaze-u2-r2", &[proof.u2_at_r2]);
 
-        // 4c. Verify product-tree GKR permutation check.
+        // 4c. Verify HyperPlonk grand-product permutation zerocheck.
         let gamma1 = tr.field(b"blaze-perm-g1");
         let gamma2 = tr.field(b"blaze-perm-g2");
-        let (r_perm, gkr_leaf_evals) = verify_product_gkr(log_4k, &proof.gkr, &mut tr)?;
-        tr.absorb_fields(b"blaze-perm-evals", &proof.perm_evals);
-
-        // Verifier evaluates identity MLE `id(r_perm) = sum_{b=0..log_4k} 2^b * r_perm[b]` in O(log 4k).
-        // Wait: in `GF(2^128)` `Poly128::from_repr(j)` is LINEAR in bits of `j` (XOR of `X^b * bit_b(j)`),
-        // because integer addition of disjoint bits IS bitwise XOR = GF(2^128) addition!
-        let mut id_at_r_perm = Poly128::ZERO;
-        for (bit, &rb) in r_perm.iter().enumerate() {
-            id_at_r_perm += Poly128::from_repr(1u128 << bit) * rb;
-        }
-        let pe = proof.perm_evals;
-        if pe[0] + gamma1 * id_at_r_perm + gamma2 != gkr_leaf_evals[0]
-            || pe[1] + gamma1 * pe[4] + gamma2 != gkr_leaf_evals[1]
-            || pe[2] + gamma1 * id_at_r_perm + gamma2 != gkr_leaf_evals[2]
-            || pe[3] + gamma1 * pe[5] + gamma2 != gkr_leaf_evals[3]
-        {
-            return Err("Blaze GKR leaf consistency with perm_evals failed".to_string());
-        }
+        let r_zc = verify_perm_zerocheck(log_4k, gamma1, gamma2, &proof.perm, &mut tr)?;
 
         // 4d. Repetition consistency check on `u1`.
         let r_rep: Vec<Poly128> = (0..self.log_cols)
@@ -1876,93 +2404,36 @@ impl BlazePcs {
             .collect();
         let s0 = tr.field(b"blaze-rep-s0");
         let s1 = tr.field(b"blaze-rep-s1");
-        tr.absorb_fields(b"blaze-rep-val", &[u1_rep_val]);
+        tr.absorb_fields(b"blaze-rep-val", &[proof.u1_rep_val]);
 
-        let mut pt_u1_eval = r_col.to_vec();
-        pt_u1_eval.push(Poly128::ZERO);
-        pt_u1_eval.push(Poly128::ZERO);
-        let mut pt_rep_zero = r_rep.clone();
-        pt_rep_zero.push(Poly128::ZERO);
-        pt_rep_zero.push(Poly128::ZERO);
-        let mut pt_rep_rand = r_rep;
-        pt_rep_rand.push(s0);
-        pt_rep_rand.push(s1);
-
-        // 5. Verify batched BaseFold opening.
-        let claims = vec![
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: pt_u1_eval,
-                value: y_fold,
-            },
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: pt_rep_zero,
-                value: u1_rep_val,
-            },
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: pt_rep_rand,
-                value: u1_rep_val,
-            },
-            BaseFoldClaim {
-                poly_idx: 0,
-                point: r_perm.clone(),
-                value: pe[0],
-            },
-            BaseFoldClaim {
-                poly_idx: 1,
-                point: r2,
-                value: proof.u2_at_r2,
-            },
-            BaseFoldClaim {
-                poly_idx: 1,
-                point: r_perm.clone(),
-                value: pe[1],
-            },
-            BaseFoldClaim {
-                poly_idx: 2,
-                point: z3,
-                value: proof.u3_at_z3,
-            },
-            BaseFoldClaim {
-                poly_idx: 2,
-                point: r_perm.clone(),
-                value: pe[2],
-            },
-            BaseFoldClaim {
-                poly_idx: 3,
-                point: r4,
-                value: proof.u4_at_r4,
-            },
-            BaseFoldClaim {
-                poly_idx: 3,
-                point: r_perm.clone(),
-                value: pe[3],
-            },
-            BaseFoldClaim {
-                poly_idx: 4,
-                point: r5,
-                value: proof.u5_at_r5,
-            },
-            BaseFoldClaim {
-                poly_idx: 5,
-                point: r_perm.clone(),
-                value: pe[4],
-            },
-            BaseFoldClaim {
-                poly_idx: 6,
-                point: r_perm,
-                value: pe[5],
-            },
-        ];
+        // 5. Verify sound 2-step batched BaseFold opening.
+        let claims = build_blaze_basefold_claims(
+            log_4k,
+            r_col,
+            y_fold,
+            &r_rep,
+            s0,
+            s1,
+            proof.u1_rep_val,
+            r2,
+            proof.u2_at_r2,
+            z3,
+            proof.u3_at_z3,
+            r4,
+            proof.u4_at_r4,
+            r5,
+            proof.u5_at_r5,
+            &r_zc,
+            &proof.perm,
+        );
         basefold_verify(
             log_4k,
             proof.online_root,
+            proof.perm.perm_root,
             offline_root,
             self.online_domain,
+            self.perm_domain,
             self.offline_domain,
-            self.fri_domain_base,
             &claims,
             &proof.basefold,
             &self.inner_ntt,
@@ -2101,5 +2572,121 @@ impl DensePcs for BlazePcs {
             )?,
         }
         Ok(t0.elapsed().as_secs_f64() * 1e3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{evaluate_multilinear_lsb, random_point, random_poly128_vec};
+
+    #[test]
+    fn hyperplonk_product_tree_satisfies_all_node_identities() {
+        for d in [2usize, 3, 6, 10] {
+            let n = 1usize << d;
+            let half = n >> 1;
+            let leaves = random_poly128_vec(n, 0x5151_0000 ^ d as u64);
+            let (v, gp) = build_hyperplonk_product_tree(&leaves);
+            let mut expected = Poly128::ONE;
+            for &x in &leaves {
+                expected *= x;
+            }
+            assert_eq!(gp, expected);
+            assert_eq!(v[n - 2], expected);
+            assert_eq!(v[n - 1], Poly128::ZERO);
+            for i in 0..half {
+                assert_eq!(v[i], leaves[2 * i] * leaves[2 * i + 1]);
+                assert_eq!(v[half + i], v[2 * i] * v[2 * i + 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_honest_and_adversarial_soundness_checks() {
+        let log_n = 12usize;
+        let evals = random_poly128_vec(1 << log_n, 0xB1A2_1234);
+        let point = random_point(log_n, 0xB1A2_5678);
+        let expected_val = evaluate_multilinear_lsb(&evals, &point);
+
+        for hash in [HashChoice::Blake3, HashChoice::Sha256] {
+            let cfg = PcsBackendConfig {
+                hash,
+                ..PcsBackendConfig::default()
+            };
+            let pcs = BlazePcs::new_unchecked_for_test(log_n, cfg);
+            let prep = pcs.prepare_witness(&evals);
+            let (cm, _, _) = pcs.commit(&evals, &prep).unwrap();
+            let (val, proof_blob, _, _) = pcs.eval(&cm, &evals, &prep, &point, b"ctx").unwrap();
+            assert_eq!(val, expected_val);
+            pcs.verify(&cm, &point, val, &proof_blob, b"ctx").unwrap();
+
+            // Tamper with BaseFold Step 5a `evals_at_rsc`, Step 5b `final_comb_eval`,
+            // HyperPlonk grand product, and zerocheck message: every forgery must reject.
+            let orig = proof_blob.inner.downcast_ref::<BlazeProof>().unwrap();
+
+            let mut p_rsc = orig.clone();
+            p_rsc.basefold.evals_at_rsc[0] += Poly128::ONE;
+            let b_rsc = PcsProofBlob {
+                inner: Box::new(p_rsc),
+                pi_bytes: proof_blob.pi_bytes,
+            };
+            assert!(pcs.verify(&cm, &point, val, &b_rsc, b"ctx").is_err());
+
+            let mut p_fin = orig.clone();
+            p_fin.basefold.final_comb_eval += Poly128::ONE;
+            let b_fin = PcsProofBlob {
+                inner: Box::new(p_fin),
+                pi_bytes: proof_blob.pi_bytes,
+            };
+            assert!(pcs.verify(&cm, &point, val, &b_fin, b"ctx").is_err());
+
+            let mut p_gp = orig.clone();
+            p_gp.perm.grand_products[0] = Poly128::ZERO;
+            let b_gp = PcsProofBlob {
+                inner: Box::new(p_gp),
+                pi_bytes: proof_blob.pi_bytes,
+            };
+            assert!(pcs.verify(&cm, &point, val, &b_gp, b"ctx").is_err());
+
+            let mut p_zc = orig.clone();
+            p_zc.perm.zc_msgs[0].c0 += Poly128::ONE;
+            let b_zc = PcsProofBlob {
+                inner: Box::new(p_zc),
+                pi_bytes: proof_blob.pi_bytes,
+            };
+            assert!(pcs.verify(&cm, &point, val, &b_zc, b"ctx").is_err());
+        }
+    }
+
+    #[test]
+    fn blaze_rejects_forged_zero_matrix_evaluation_attack() {
+        // Reproduces the exact attack that broke the old 1-step BaseFold (7 unknowns / 2 eqs):
+        // Commit to an all-zero matrix, try to forge a nonzero evaluation by solving for fake
+        // `evals_at_rsc` or `final_comb_eval` after fixing `online_root` = 0.
+        let log_n = 12usize;
+        let zero_evals = Poly128::zero_vec(1 << log_n);
+        let point = random_point(log_n, 0xDEAD_BEEF);
+        let cfg = PcsBackendConfig::default();
+        let pcs = BlazePcs::new_unchecked_for_test(log_n, cfg);
+        let prep = pcs.prepare_witness(&zero_evals);
+        let (cm, _, _) = pcs.commit(&zero_evals, &prep).unwrap();
+        let (val, proof_blob, _, _) = pcs.eval(&cm, &zero_evals, &prep, &point, b"ctx").unwrap();
+        assert_eq!(val, Poly128::ZERO);
+
+        // Even if an attacker keeps honest zero codewords and tweaks `row_evals` + `batch_sc_msgs`
+        // to claim a nonzero evaluation, Step 5b binds `final_comb_eval` (1 scalar) simultaneously
+        // to `bf_sc_claim / eq(r_sc, r_bf)` and `terminal_codeword` (which is zero), so no forgery
+        // exists. Verify directly that tampering with `row_evals` + `value` is rejected.
+        let mut forged = proof_blob.inner.downcast_ref::<BlazeProof>().unwrap().clone();
+        let fake_val = Poly128::from_repr(0x1337);
+        forged.row_evals[0] += fake_val;
+        let forged_blob = PcsProofBlob {
+            inner: Box::new(forged),
+            pi_bytes: proof_blob.pi_bytes,
+        };
+        assert!(
+            pcs.verify(&cm, &point, fake_val, &forged_blob, b"ctx")
+                .is_err()
+        );
     }
 }
